@@ -1,12 +1,10 @@
 import argparse
 import json
-import os
-import re
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from math import ceil
 
-from openai import APIError, OpenAI
+from openai import APIError
 from tqdm import tqdm
 
 from common import (
@@ -18,6 +16,10 @@ from common import (
     REASONING_EFFORT,
     TAGS,
     THINKING,
+    deepseek_client,
+    existing_short_checkpoint,
+    parse_date,
+    parse_json_reply,
     save_checkpoint,
 )
 
@@ -27,17 +29,6 @@ RESPONSE_TOKENS = 240
 # 每篇额外思考 tokens 的预算假设。
 THINKING_TOKENS = {"low": 300, "high": 700, "max": 2000}
 EFFORT_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
-_client = None
-
-
-def _get_client():
-    global _client
-    if _client is None:
-        api_key = os.environ.get("DEEPSEEK_API_KEY")
-        if not api_key:
-            raise RuntimeError("环境变量 DEEPSEEK_API_KEY 未设置")
-        _client = OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
-    return _client
 
 
 def _build_prompt(news, title=""):
@@ -49,19 +40,8 @@ def _build_prompt(news, title=""):
     )
 
 
-def parse_model_response(content):
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("模型返回空响应")
-
-    text = content.lstrip("\ufeff \t\r\n")
-    text = re.sub(r"\A```(?:json)?\s*", "", text, flags=re.IGNORECASE)
-    try:
-        # 读取开头的 JSON 对象，容忍模型在对象后附带说明或代码围栏。
-        data, _ = json.JSONDecoder().raw_decode(text)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"模型返回无效 JSON（{error}）") from error
-    if not isinstance(data, dict):
-        raise ValueError("模型返回的 JSON 不是对象")
+def parse_model_response(response):
+    data = parse_json_reply(response)
     summary = data.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("模型返回空摘要")
@@ -74,7 +54,7 @@ def short(content, title=""):
     if THINKING["thinking"]["type"] == "enabled" and REASONING_EFFORT is not None:
         options["reasoning_effort"] = REASONING_EFFORT
     prompt = _build_prompt(content, title or "")
-    client = _get_client()
+    client = deepseek_client()
     for attempt in range(2):
         resp = client.chat.completions.create(
             model=MODEL,
@@ -84,7 +64,7 @@ def short(content, title=""):
             **options,
         )
         try:
-            data = parse_model_response(resp.choices[0].message.content if resp.choices else None)
+            data = parse_model_response(resp)
             break
         except ValueError:
             if attempt == 1:
@@ -102,16 +82,6 @@ def short(content, title=""):
     else:
         new_title = None
     return summary, tag, new_title
-
-
-def parse_date(value):
-    try:
-        day = date.fromisoformat(value)
-    except ValueError:
-        raise argparse.ArgumentTypeError("日期须为 YYYY-MM-DD") from None
-    if value != day.isoformat():
-        raise argparse.ArgumentTypeError("日期须为 YYYY-MM-DD")
-    return day
 
 
 def print_cost_estimate(articles):
@@ -154,13 +124,14 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
         if not isinstance(article, dict) or not isinstance(article.get("content"), str):
             raise ValueError(f"第 {index} 条缺少文本字段 content，文件 {checkpoint}")
 
-    destination = checkpoint_dir / f"{day.isoformat()}_clean.json"
+    destination = checkpoint_dir / f"{day.isoformat()}_short.json"
+    previous = existing_short_checkpoint(checkpoint_dir, day)
     saved = {}
-    if destination.exists():
-        with destination.open(encoding="utf-8") as file:
+    if previous.exists():
+        with previous.open(encoding="utf-8") as file:
             rows = json.load(file)
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise ValueError(f"摘要文件应包含新闻数组 {destination}")
+            raise ValueError(f"摘要文件应包含新闻数组 {previous}")
         saved = {row["input_sha256"]: row for row in rows if isinstance(row.get("input_sha256"), str)}
 
     # 新闻或摘要设置变化后重新生成。思考关闭时，强度设置不影响结果。
@@ -202,11 +173,11 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
                 result["title"] = new_title
             result.update(original_title=original_title, summary=summary, tag=tag, input_sha256=key)
             saved[key] = result
-            save_checkpoint(checkpoint_dir, day, [saved[k] for k in keys if k in saved], suffix="_clean")
+            save_checkpoint(checkpoint_dir, day, [saved[k] for k in keys if k in saved], suffix="_short")
 
     results = [saved[key] for key in keys]
     if not pending:
-        save_checkpoint(checkpoint_dir, day, results, suffix="_clean")
+        save_checkpoint(checkpoint_dir, day, results, suffix="_short")
     failed = sum("summary_error" in result for result in results)
     if failed:
         raise RuntimeError(f"已保存 {len(results)} 条至 {destination}，其中 {failed} 条摘要失败。重新运行可重试失败条目。")

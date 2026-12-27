@@ -1,11 +1,56 @@
+import argparse
 import json
-from datetime import timedelta, timezone
+import os
+import re
+from datetime import date, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
 BEIJING_TIME = timezone(timedelta(hours=8))
 CHECKPOINT_DIR = Path(__file__).resolve().parent / "checkpoints"
+
+
+def parse_date(value):
+    try:
+        day = date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("日期须为 YYYY-MM-DD") from None
+    if value != day.isoformat():
+        raise argparse.ArgumentTypeError("日期须为 YYYY-MM-DD")
+    return day
+
+
+def existing_short_checkpoint(directory, day):
+    path = directory / f"{day.isoformat()}_short.json"
+    legacy = directory / f"{day.isoformat()}_clean.json"
+    return legacy if not path.exists() and legacy.exists() else path
+
+
+@cache
+def deepseek_client():
+    from openai import OpenAI
+
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        raise RuntimeError("环境变量 DEEPSEEK_API_KEY 未设置")
+    return OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
+
+
+def parse_json_reply(response):
+    content = response.choices[0].message.content if response.choices else None
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("模型返回空响应")
+    text = content.lstrip("\ufeff \t\r\n")
+    text = re.sub(r"\A```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"模型返回无效 JSON（{error}）") from error
+    if not isinstance(data, dict):
+        raise ValueError("模型返回的 JSON 不是对象")
+    return data
 
 
 def save_checkpoint(directory, day, articles, *, suffix=""):
