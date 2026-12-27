@@ -1,13 +1,16 @@
 import gzip
+import json
 import re
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from time import sleep
 from urllib.error import HTTPError, URLError
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import urlencode, urldefrag, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from common import BEIJING_TIME, CHECKPOINT_DIR, NEWS_PROXY_URL, NEWS_SOURCES, save_checkpoint
@@ -26,7 +29,8 @@ MEDIA_TAGS = {"audio", "iframe", "img", "video"}
 class NewsLink:
     url: str
     title: str
-    published_at: date | datetime
+    published_at: datetime | None
+    content: str | None = None
 
 
 class ArticleParser(HTMLParser):
@@ -41,8 +45,10 @@ class ArticleParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attributes = dict(attrs)
-        if tag == "meta" and "name" in attributes:
-            self.metadata[attributes["name"]] = attributes.get("content") or ""
+        if tag == "meta":
+            key = attributes.get("name") or attributes.get("property")
+            if key:
+                self.metadata[key] = attributes.get("content") or ""
 
         if not self.open_tags:
             markers = (attributes.get("class") or "").split()
@@ -100,7 +106,7 @@ def fetch_html(opener, url):
 def news_link(entry_url, row, published_at):
     url = urldefrag(urljoin(entry_url, unescape(row["url"])))[0]
     title = " ".join(unescape(re.sub(r"<[^>]+>", "", row["title"])).split())
-    if urlsplit(url).scheme not in {"http", "https"} or not title:
+    if not row["url"] or urlsplit(url).scheme not in {"http", "https"} or not title:
         raise RuntimeError(f"无法解析新闻条目 {entry_url}")
     return NewsLink(url, title, published_at)
 
@@ -113,6 +119,20 @@ def parse_article_body(html, body_markers):
     return parser
 
 
+def article_published_at(parser, url):
+    return beijing_timestamp(parser.metadata.get("article:published_time", ""), url)
+
+
+def beijing_timestamp(value, url):
+    try:
+        published_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if published_at.tzinfo is not None:
+            return published_at.astimezone(BEIJING_TIME)
+    except ValueError:
+        pass
+    raise RuntimeError(f"未提取到带时区的新闻发布时间 {url}")
+
+
 class Special:
     """各站点的列表、正文和发布时间规则。"""
 
@@ -122,13 +142,17 @@ class Special:
         r'<div class="dd_time">\s*(?P<day>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2})\s*</div>',
         re.DOTALL,
     )
-    SPP_PAGINATION = re.compile(
-        r"""createPageHTML\(['"]page_div['"],\s*(\d+),\s*(\d+),\s*['"]index['"],\s*['"]shtml['"]"""
-    )
-    SPP_ROWS = re.compile(
-        r'<li>\s*<a href="(?P<url>[^"]+/t\d{8}_\d+\.shtml)"[^>]*>'
-        r'(?P<title>(?:(?!</a>).)*)</a>\s*<span>\s*(?P<day>\d{4}-\d{2}-\d{2})\s*</span>\s*</li>',
+    CHINANEWS_SECTIONS = {"gj", "gn", "cj", "jk"}
+    GUARDIAN_ROWS = re.compile(
+        r'<a href="(?P<url>[^"]+)" class="fc-item__link"[^>]*>(?P<title>.*?)</a>',
         re.DOTALL,
+    )
+    UN_STORY = re.compile(r"""<a\b[^>]*\bhref=["']((?:https://news\.un\.org)?/zh/story/\d{4}/\d{2}/\d+)["']""")
+    UN_DATE = re.compile(r'<time datetime="([^"]+)" class="datetime">')
+    UN_NEXT = re.compile(r'<a href="(\?page=\d+)"[^>]*\brel="next"')
+    MONTHS = (
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
     )
 
     @staticmethod
@@ -142,6 +166,9 @@ class Special:
         for row in rows:
             if row["day"] != day.strftime("%m-%d"):
                 raise RuntimeError(f"中国新闻网归档日期与请求日期不一致 {archive_url}")
+            section = urlsplit(row["url"]).path.lstrip("/").partition("/")[0]
+            if section not in Special.CHINANEWS_SECTIONS:
+                continue
             published_at = datetime.combine(day, time.fromisoformat(row["time"]), BEIJING_TIME)
             links.append(news_link(archive_url, row, published_at))
         return links
@@ -154,59 +181,188 @@ class Special:
         return parser, link.published_at, is_media
 
     @staticmethod
-    def spp_links(opener, entry_url, day):
-        page_number = 1
+    def un_news_links(opener, entry_url, day):
+        previous_day = day - timedelta(days=1)
         page_url = entry_url
+        seen_pages = set()
         links = []
-        while True:
+        while page_url:
+            if page_url in seen_pages:
+                raise RuntimeError(f"联合国新闻列表分页循环 {page_url}")
+            seen_pages.add(page_url)
             page = fetch_html(opener, page_url)
-            pagination = Special.SPP_PAGINATION.search(page)
-            rows = [(date.fromisoformat(row["day"]), row) for row in Special.SPP_ROWS.finditer(page)]
-            if not pagination or int(pagination[2]) != page_number or not rows:
-                raise RuntimeError(f"最高人民检察院列表页解析失败 {page_url}")
-            dates = [published_day for published_day, _ in rows]
-            if dates != sorted(dates, reverse=True):
-                raise RuntimeError(f"最高人民检察院列表页日期顺序异常 {page_url}")
-
-            links.extend(news_link(page_url, row, published_day) for published_day, row in rows if published_day == day)
-            if dates[-1] < day or page_number >= int(pagination[1]):
-                return links
-            page_number += 1
-            page_url = urljoin(entry_url, f"index_{page_number}.shtml")
+            dates = [beijing_timestamp(value, page_url).date() for value in Special.UN_DATE.findall(page)]
+            urls = {urljoin(page_url, url) for url in Special.UN_STORY.findall(page)}
+            if not dates or not urls:
+                raise RuntimeError(f"联合国新闻列表解析失败 {page_url}")
+            if max(dates) < previous_day:
+                break
+            links.extend(NewsLink(url, "", None) for url in sorted(urls))
+            next_page = Special.UN_NEXT.search(page)
+            if min(dates) < previous_day or next_page is None:
+                break
+            page_url = urljoin(page_url, next_page[1])
+        return links
 
     @staticmethod
-    def spp_article(html, link):
-        parser = parse_article_body(html, {"fontzoom"})
-        published_at = link.published_at
-        value = parser.metadata.get("firstpublishedtime")
-        if value:
+    def un_news_article(html, link):
+        parser = parse_article_body(html, {"field--name-field-text-column", "field--name-body"})
+        if not parser.paragraphs:
+            parser = parse_article_body(html, {"view-display-id-block_lead"})
+        return parser, article_published_at(parser, link.url), False
+
+    @staticmethod
+    def cnn_links(opener, entry_url, day):
+        days = (day - timedelta(days=1), day)
+        months = {value.strftime("%Y/%m") for value in days}
+        prefixes = tuple(f"/{value:%Y/%m/%d}/" for value in days)
+        links = []
+        for section in ("world", "climate"):
+            for month in sorted(months):
+                sitemap = urljoin(entry_url, f"{section}/{month}.xml")
+                try:
+                    xml = fetch_html(opener, sitemap)
+                except RuntimeError as error:
+                    # 未发布过文章的栏目月份可能没有 sitemap。
+                    if isinstance(error.__cause__, HTTPError) and error.__cause__.code == 404 and section == "climate":
+                        continue
+                    raise
+                try:
+                    root = ET.fromstring(xml)
+                except ET.ParseError as error:
+                    raise RuntimeError(f"CNN 站点地图解析失败 {sitemap}（{error}）") from error
+                if not root.tag.endswith("}urlset"):
+                    raise RuntimeError(f"CNN 站点地图结构异常 {sitemap}")
+                for row in root.findall("{*}url"):
+                    url = row.findtext("{*}loc", "")
+                    if urlsplit(url).hostname != urlsplit(entry_url).hostname or not urlsplit(url).path.startswith(prefixes):
+                        continue
+                    links.append(NewsLink(url, "", None))
+        return links
+
+    @staticmethod
+    def cnn_article(html, link):
+        parser = parse_article_body(html, {"article__content"})
+        return parser, article_published_at(parser, link.url), False
+
+    @staticmethod
+    def who_links(opener, entry_url, day):
+        start = datetime.combine(day, time.min, BEIJING_TIME).astimezone(timezone.utc)
+        end = start + timedelta(days=1)
+        query = urlencode({
+            "sf_provider": "dynamicProvider372",
+            "sf_culture": "en",
+            "$select": "Title,UseOverrideTitle,OverrideTitle,TitleSuffix,ItemDefaultUrl,PublicationDateAndTime",
+            "$filter": f"PublicationDateAndTime ge {start:%Y-%m-%dT%H:%M:%SZ} and PublicationDateAndTime lt {end:%Y-%m-%dT%H:%M:%SZ}",
+        })
+        page_url = f"{entry_url}?{query}"
+        links = []
+        while page_url:
+            page = fetch_html(opener, page_url)
             try:
-                article_time = datetime.strptime(value, "%Y-%m-%d-%H:%M:%S")
-            except ValueError:
-                pass
-            else:
-                if article_time.date() == published_at:
-                    published_at = article_time.replace(tzinfo=BEIJING_TIME)
-        return parser, published_at, False
+                data = json.loads(page)
+                for row in data["value"]:
+                    published_at = beijing_timestamp(row["PublicationDateAndTime"], page_url)
+                    title = row["Title"]
+                    if row.get("UseOverrideTitle") and row.get("OverrideTitle"):
+                        title = row["OverrideTitle"]
+                    elif row.get("TitleSuffix"):
+                        title = f"{title} - {row['TitleSuffix']}"
+                    path = "/emergencies/disease-outbreak-news/item/" + row["ItemDefaultUrl"].lstrip("/")
+                    links.append(news_link(entry_url, {"url": path, "title": title}, published_at))
+                next_page = data.get("@odata.nextLink")
+                page_url = urljoin(page_url, next_page) if next_page else None
+            except (KeyError, TypeError, ValueError) as error:
+                raise RuntimeError(f"世卫组织疫情通报无法解析 {entry_url}（{error}）") from error
+        return links
+
+    @staticmethod
+    def who_article(html, link):
+        parser = parse_article_body(html, {"don-content"})
+        return parser, link.published_at, False
+
+    @staticmethod
+    def gdacs_links(opener, entry_url, day):
+        try:
+            root = ET.fromstring(fetch_html(opener, entry_url))
+        except ET.ParseError as error:
+            raise RuntimeError(f"GDACS 灾害警报无法解析 {entry_url}（{error}）") from error
+        channel = root.find("channel")
+        if channel is None:
+            raise RuntimeError(f"GDACS 灾害警报结构异常 {entry_url}")
+        links = []
+        for item in channel.findall("item"):
+            level = item.findtext("{*}alertlevel", "").strip()
+            if level.lower() not in {"orange", "red"}:
+                continue
+            try:
+                published_at = parsedate_to_datetime(item.findtext("pubDate", ""))
+                if published_at.tzinfo is None:
+                    raise ValueError("警报时间缺少时区")
+            except (TypeError, ValueError) as error:
+                raise RuntimeError(f"GDACS 灾害警报时间无效 {entry_url}（{error}）") from error
+            published_at = published_at.astimezone(BEIJING_TIME)
+            if published_at.date() != day:
+                continue
+            row = {"url": item.findtext("link", "").replace("http://", "https://", 1), "title": item.findtext("title", "")}
+            link = news_link(entry_url, row, published_at)
+            description = item.findtext("description", "").strip()
+            severity = item.findtext("{*}severity", "").strip()
+            content = "\n".join(part for part in (f"GDACS alert level: {level}.", description, severity) if part)
+            links.append(NewsLink(link.url, link.title, published_at, content))
+        return links
+
+    @staticmethod
+    def guardian_links(opener, entry_url, day):
+        links = []
+        environment = urljoin(entry_url, "/environment/")
+        for section in (entry_url, environment):
+            for archive_day in (day - timedelta(days=1), day):
+                month = Special.MONTHS[archive_day.month - 1][:3].lower()
+                archive_url = urljoin(section, f"{archive_day:%Y}/{month}/{archive_day:%d}/all")
+                page = fetch_html(opener, archive_url)
+                rows = list(Special.GUARDIAN_ROWS.finditer(page))
+                if len(rows) != page.count('class="fc-item__link"') or "pagination__action--static" not in page:
+                    raise RuntimeError(f"卫报日归档解析不完整 {archive_url}")
+                links.extend(news_link(archive_url, row, None) for row in rows)
+        return links
+
+    @staticmethod
+    def guardian_article(html, link):
+        parser = parse_article_body(html, {"article-body-viewer-selector"})
+        path = urlsplit(link.url).path.split("/")
+        is_media = "gallery" in path or "video" in path
+        return parser, article_published_at(parser, link.url), is_media
 
 
 SOURCE_HANDLERS = {
     "chinanews": (Special.chinanews_links, Special.chinanews_article),
-    "spp": (Special.spp_links, Special.spp_article),
+    "un_news_zh": (Special.un_news_links, Special.un_news_article),
+    "cnn": (Special.cnn_links, Special.cnn_article),
+    "guardian": (Special.guardian_links, Special.guardian_article),
+    "who_don": (Special.who_links, Special.who_article),
+    "gdacs": (Special.gdacs_links, None),
 }
 
 
-def fetch_article(opener, source, link, parse_article):
-    html = fetch_html(opener, link.url)
-    parser, published_at, is_media = parse_article(html, link)
-    content = "\n\n".join(parser.paragraphs)
-    if not content and not (parser.has_media or is_media):
-        raise RuntimeError(f"未提取到新闻正文 {link.url}")
+def fetch_article(opener, source, link, parse_article, day):
+    title, published_at, content = link.title, link.published_at, link.content
+    if content is None:
+        html = fetch_html(opener, link.url)
+        parser, published_at, is_media = parse_article(html, link)
+        if published_at.date() != day:
+            return None
+        title = title or parser.metadata.get("og:title", "").strip()
+        content = "\n\n".join(parser.paragraphs)
+        if not content and not (parser.has_media or is_media):
+            raise RuntimeError(f"未提取到新闻正文 {link.url}")
+    if not title:
+        raise RuntimeError(f"未提取到新闻标题 {link.url}")
 
     return {
         "source_id": source["id"],
         "source": source["name"],
-        "title": link.title,
+        "title": title,
         "url": link.url,
         "published_at": published_at.isoformat(),
         "content": content,
@@ -219,15 +375,17 @@ def crawl_source(source, day):
     find_links, parse_article = SOURCE_HANDLERS[source["id"]]
     links = find_links(opener, source["entry_url"], day)
     unique_links = {link.url: link for link in links}
-    print(f"{source['name']} {day} 找到 {len(unique_links)} 篇", flush=True)
+    print(f"{source['name']} {day} 找到 {len(unique_links)} 个候选条目", flush=True)
 
     articles = []
     failures = []
     with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(fetch_article, opener, source, link, parse_article) for link in unique_links.values()]
+        futures = [executor.submit(fetch_article, opener, source, link, parse_article, day) for link in unique_links.values()]
         for future in futures:
             try:
-                articles.append(future.result())
+                article = future.result()
+                if article is not None:
+                    articles.append(article)
             except RuntimeError as error:
                 failures.append(str(error))
     if failures:
