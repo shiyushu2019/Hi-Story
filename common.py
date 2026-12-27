@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -90,8 +91,8 @@ TAGS = [
 
 # 模型配置
 MODEL = "deepseek-v4-flash"
-THINKING = {"thinking": {"type": "disabled"}}
-# THINKING = {"thinking": {"type": "enabled"}}
+THINKING_ENABLED = False
+# THINKING_ENABLED = True
 REASONING_EFFORT = None
 # REASONING_EFFORT = "high"
 
@@ -126,6 +127,14 @@ PROMPT_TEMPLATE = (
     "原标题：{title}\n"
     "正文：\n{news}"
 )
+
+
+def short_input_hash(article):
+    mode = "enabled" if THINKING_ENABLED else "disabled"
+    effort = REASONING_EFFORT if THINKING_ENABLED else None
+    settings = (MODEL, mode, effort, PROMPT_TEMPLATE, TAGS)
+    data = json.dumps((settings, article), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
 
 
 # use_proxy 为 true 的来源使用本机 HTTP 代理访问采集入口和原文。

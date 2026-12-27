@@ -1,4 +1,5 @@
 import gzip
+import http.client
 import json
 import re
 import xml.etree.ElementTree as ET
@@ -95,8 +96,11 @@ def fetch_text(opener, url):
                 if not charset:
                     match = re.search(rb"""charset\s*=\s*["']?([\w-]+)""", data[:4096], re.IGNORECASE)
                     charset = match[1].decode("ascii") if match else "utf-8"
-                return data.decode(charset, errors="replace")
-        except (OSError, URLError) as error:
+                try:
+                    return data.decode(charset, errors="replace")
+                except LookupError:
+                    return data.decode("utf-8", errors="replace")
+        except (http.client.HTTPException, OSError, URLError) as error:
             retryable = not isinstance(error, HTTPError) or error.code in RETRYABLE_STATUS
             if not retryable or attempt == 3:
                 raise RuntimeError(f"请求失败 {url} ({error})") from error

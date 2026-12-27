@@ -11,12 +11,13 @@ from common import (
     MODEL,
     REASONING_EFFORT,
     TAGS,
-    THINKING,
+    THINKING_ENABLED,
     deepseek_client,
     existing_short_checkpoint,
     parse_date,
     parse_json_reply,
     save_checkpoint,
+    short_input_hash,
 )
 
 
@@ -69,7 +70,7 @@ def validate_story(data):
     return story
 
 
-def request_json(client, prompt, articles, validate, *, thinking, effort=None):
+def request_json(client, prompt, articles, validate, *, thinking_enabled, effort=None):
     items = [
         {
             "id": article["id"],
@@ -81,7 +82,8 @@ def request_json(client, prompt, articles, validate, *, thinking, effort=None):
         for article in articles
     ]
     payload = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-    options = {"reasoning_effort": effort} if effort is not None else {}
+    thinking_mode = "enabled" if thinking_enabled else "disabled"
+    options = {"reasoning_effort": effort} if thinking_enabled and effort is not None else {}
 
     for attempt in range(2):
         message = f"{prompt}\n新闻 JSON：{payload}"
@@ -92,7 +94,7 @@ def request_json(client, prompt, articles, validate, *, thinking, effort=None):
                 model=MODEL,
                 messages=[{"role": "user", "content": message}],
                 response_format={"type": "json_object"},
-                extra_body=thinking,
+                extra_body={"thinking": {"type": thinking_mode}},
                 max_tokens=MAX_OUTPUT_TOKENS,
                 **options,
             )
@@ -122,7 +124,7 @@ def request_groups(client, left, right):
         prompt += f"\n只返回同时包含左右两批 ID 的重复组。右批 ID 为 {sorted(right_ids)}。"
     return request_json(
         client, prompt, articles, lambda data: validate_groups(data, ids, right_ids),
-        thinking={"thinking": {"type": "enabled"}}, effort="high",
+        thinking_enabled=True, effort="high",
     )
 
 
@@ -149,18 +151,21 @@ def find_groups(client, left, right=()):
 
 
 def synthesize(client, articles):
-    if len(articles) == 1:
-        return articles[0]
+    prompt = f"{SYNTHESIS_PROMPT}\n可选标签：{json.dumps(TAGS, ensure_ascii=False)}"
     try:
-        prompt = f"{SYNTHESIS_PROMPT}\n可选标签：{json.dumps(TAGS, ensure_ascii=False)}"
-        effort = REASONING_EFFORT if THINKING["thinking"]["type"] == "enabled" else None
-        story = request_json(client, prompt, articles, validate_story, thinking=THINKING, effort=effort)
+        return request_json(
+            client, prompt, articles, validate_story,
+            thinking_enabled=THINKING_ENABLED, effort=REASONING_EFFORT,
+        )
     except OverflowError:
         if len(articles) == 2:
             raise
         middle = len(articles) // 2
-        return synthesize(client, [synthesize(client, articles[:middle]), synthesize(client, articles[middle:])])
-    return {**articles[0], **story}
+        reduced = []
+        for batch in (articles[:middle], articles[middle:]):
+            story = synthesize(client, batch) if len(batch) > 1 else {}
+            reduced.append({**batch[0], **story})
+        return synthesize(client, reduced)
 
 
 def merge_articles(client, rows):
@@ -179,11 +184,10 @@ def merge_articles(client, rows):
     for members in sorted(clusters, key=min):
         group_articles = [articles[id_ - 1] for id_ in sorted(members)]
         representative_id = group_articles[0]["id"]
-        draft = synthesize(client, group_articles)
         merged = rows[representative_id - 1].copy()
         merged.pop("input_sha256", None)
         merged.pop("original_title", None)
-        merged.update({field: draft[field] for field in ("title", "summary", "tag")})
+        merged.update(synthesize(client, group_articles))
         merged["sources"] = [
             {
                 **{field: row.get(field) for field in ("id", "source_id", "source", "url", "published_at")},
@@ -214,8 +218,10 @@ def deduplicate_day(day, checkpoint_dir=CHECKPOINT_DIR):
     if raw.exists():
         with raw.open(encoding="utf-8") as file:
             original = json.load(file)
-        if Counter((row.get("source_id"), row.get("url")) for row in rows) != Counter(
-            (row.get("source_id"), row.get("url")) for row in original
+        if not isinstance(original, list) or any(not isinstance(row, dict) for row in original):
+            raise ValueError(f"采集文件格式错误 {raw}")
+        if Counter(row.get("input_sha256") for row in rows) != Counter(
+            short_input_hash(row) for row in original
         ):
             raise ValueError("摘要和采集文件的新闻清单不一致，请先跑完 short.py")
 

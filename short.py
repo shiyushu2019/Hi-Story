@@ -1,7 +1,6 @@
 import argparse
 import json
 from datetime import datetime, timedelta
-from hashlib import sha256
 from math import ceil
 
 from openai import APIError
@@ -15,12 +14,13 @@ from common import (
     PROMPT_TEMPLATE,
     REASONING_EFFORT,
     TAGS,
-    THINKING,
+    THINKING_ENABLED,
     deepseek_client,
     existing_short_checkpoint,
     parse_date,
     parse_json_reply,
     save_checkpoint,
+    short_input_hash,
 )
 
 
@@ -51,8 +51,9 @@ def parse_model_response(response):
 def short(content, title=""):
     """返回 (摘要, 标签, 可选的新标题)。"""
     options = {}
-    if THINKING["thinking"]["type"] == "enabled" and REASONING_EFFORT is not None:
+    if THINKING_ENABLED and REASONING_EFFORT is not None:
         options["reasoning_effort"] = REASONING_EFFORT
+    thinking_mode = "enabled" if THINKING_ENABLED else "disabled"
     prompt = _build_prompt(content, title or "")
     client = deepseek_client()
     for attempt in range(2):
@@ -60,7 +61,7 @@ def short(content, title=""):
             model=MODEL,
             messages=[{"role": "user", "content": prompt}],
             response_format={"type": "json_object"},
-            extra_body=THINKING,
+            extra_body={"thinking": {"type": thinking_mode}},
             **options,
         )
         try:
@@ -99,7 +100,7 @@ def print_cost_estimate(articles):
 
     effort_label = "关闭"
     thinking_tokens = 0
-    if THINKING["thinking"]["type"] == "enabled":
+    if THINKING_ENABLED:
         effort = REASONING_EFFORT or "high"
         effort_label = EFFORT_ALIASES.get(effort, effort)
         if effort_label not in THINKING_TOKENS:
@@ -120,9 +121,11 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
         articles = json.load(file)
     if not isinstance(articles, list):
         raise ValueError(f"采集文件应包含新闻数组 {checkpoint}")
+    tasks = []
     for index, article in enumerate(articles, start=1):
         if not isinstance(article, dict) or not isinstance(article.get("content"), str):
             raise ValueError(f"第 {index} 条缺少文本字段 content，文件 {checkpoint}")
+        tasks.append((index, short_input_hash(article), article))
 
     destination = checkpoint_dir / f"{day.isoformat()}_short.json"
     previous = existing_short_checkpoint(checkpoint_dir, day)
@@ -134,17 +137,9 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             raise ValueError(f"摘要文件应包含新闻数组 {previous}")
         saved = {row["input_sha256"]: row for row in rows if isinstance(row.get("input_sha256"), str)}
 
-    # 新闻或摘要设置变化后重新生成。思考关闭时，强度设置不影响结果。
-    thinking_mode = THINKING["thinking"]["type"]
-    effort = REASONING_EFFORT if thinking_mode == "enabled" else None
-    settings = (MODEL, thinking_mode, effort, PROMPT_TEMPLATE, TAGS)
-    keys = [
-        sha256(json.dumps((settings, article), sort_keys=True).encode("utf-8")).hexdigest()
-        for article in articles
-    ]
     pending = [
         (index, key, article)
-        for index, (key, article) in enumerate(zip(keys, articles), start=1)
+        for index, key, article in tasks
         if key not in saved or "summary_error" in saved[key]
     ]
     reused = len(articles) - len(pending)
@@ -173,9 +168,10 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
                 result["title"] = new_title
             result.update(original_title=original_title, summary=summary, tag=tag, input_sha256=key)
             saved[key] = result
-            save_checkpoint(checkpoint_dir, day, [saved[k] for k in keys if k in saved], suffix="_short")
+            results = [saved[key] for _, key, _ in tasks if key in saved]
+            save_checkpoint(checkpoint_dir, day, results, suffix="_short")
 
-    results = [saved[key] for key in keys]
+    results = [saved[key] for _, key, _ in tasks]
     if not pending:
         save_checkpoint(checkpoint_dir, day, results, suffix="_short")
     failed = sum("summary_error" in result for result in results)
