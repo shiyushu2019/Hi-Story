@@ -6,7 +6,7 @@ from datetime import datetime, time, timedelta
 from urllib.parse import urljoin, urlsplit
 
 from common import BEIJING_TIME
-from crawler import article_published_at, fetch_html, news_link, parse_article_body
+from crawler import article_published_at, fetch_text, news_link, parse_article_body
 from crawler import Special as CurrentSpecial
 
 
@@ -77,7 +77,7 @@ class Special:
     @staticmethod
     def chinanews_links(opener, entry_url, day):
         archive_url = urljoin(entry_url, f"{day:%Y/%m%d}/news.shtml")
-        page = fetch_html(opener, archive_url)
+        page = fetch_text(opener, archive_url)
         rows = list(CurrentSpecial.CHINANEWS_ROWS.finditer(page))
         if not rows or len(rows) != page.count('<div class="dd_bt">'):
             raise RuntimeError(f"中国新闻网归档列表解析不完整 {archive_url}")
@@ -86,13 +86,13 @@ class Special:
             if row["day"] != day.strftime("%m-%d"):
                 raise RuntimeError(f"中国新闻网归档日期与请求日期不一致 {archive_url}")
             published_at = datetime.combine(day, time.fromisoformat(row["time"]), BEIJING_TIME)
-            links.append(news_link(archive_url, row, published_at))
+            links.append(news_link(archive_url, row["url"], row["title"], published_at))
         return links
 
     @staticmethod
     def ithome_links(opener, entry_url, day):
         archive_url = urljoin(entry_url, f"{day.isoformat()}.html")
-        page = fetch_html(opener, archive_url)
+        page = fetch_text(opener, archive_url)
         rows = list(Special.ITHOME_ROWS.finditer(page))
         if not rows or len(rows) != page.count('<a class="t"'):
             raise RuntimeError(f"IT之家日归档解析不完整 {archive_url}")
@@ -104,7 +104,7 @@ class Special:
             published_at = datetime.fromisoformat(row["published_at"]).replace(tzinfo=BEIJING_TIME)
             if published_at.date() != day:
                 raise RuntimeError(f"IT之家归档日期与请求日期不一致 {archive_url}")
-            links.append(news_link(archive_url, row, published_at))
+            links.append(news_link(archive_url, row["url"], row["title"], published_at))
         return links
 
     @staticmethod
@@ -118,7 +118,7 @@ class Special:
         for archive_day in (day - timedelta(days=1), day):
             month = Special.MONTHS[archive_day.month - 1]
             archive_url = urljoin(entry_url, f"{archive_day.year}/{month}/{archive_day.day}/")
-            page = fetch_html(opener, archive_url)
+            page = fetch_text(opener, archive_url)
             # CNBC 的归档条目在页面内嵌的 JSON 中。
             prefix = re.search(r"window\.__c_data\s*=\s*", page)
             if prefix is None:
@@ -143,7 +143,7 @@ class Special:
                     continue
                 if not re.fullmatch(r"/(?:[^/]+/)*\d{4}/\d{2}/\d{2}/[^/]+\.html", url.path):
                     continue
-                links.append(news_link(archive_url, row, None))
+                links.append(news_link(archive_url, row["url"], row["title"], None))
         return links
 
     @staticmethod

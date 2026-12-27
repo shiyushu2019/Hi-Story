@@ -22,7 +22,7 @@ from common import (
 )
 
 
-# 每篇约 300 字的摘要、标签、可选的新标题及 JSON 格式开销。
+# 每篇约 300 个中文字或 150 个英文词的摘要及其他 JSON 字段。
 RESPONSE_TOKENS = 240
 # 每篇额外思考 tokens 的预算假设。
 THINKING_TOKENS = {"low": 300, "high": 700, "max": 2000}
@@ -68,12 +68,12 @@ def parse_model_response(content):
     return data
 
 
-def short(string, title=None):
-    """返回摘要和标签。传入 title 时，额外返回可选的新标题。"""
+def short(content, title=""):
+    """返回 (摘要, 标签, 可选的新标题)。"""
     options = {}
     if THINKING["thinking"]["type"] == "enabled" and REASONING_EFFORT is not None:
         options["reasoning_effort"] = REASONING_EFFORT
-    prompt = _build_prompt(string, title or "")
+    prompt = _build_prompt(content, title or "")
     client = _get_client()
     for attempt in range(2):
         resp = client.chat.completions.create(
@@ -96,8 +96,6 @@ def short(string, title=None):
     tag = tag.strip() if isinstance(tag, str) else None
     if tag not in TAGS:
         tag = "其他"
-    if title is None:
-        return summary, tag
     new_title = data.get("new_title")
     if isinstance(title, str) and title.strip() and isinstance(new_title, str):
         new_title = " ".join(new_title.split()) or None
@@ -165,8 +163,14 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             raise ValueError(f"摘要文件应包含新闻数组 {destination}")
         saved = {row["input_sha256"]: row for row in rows if isinstance(row.get("input_sha256"), str)}
 
-    # 指纹覆盖原始记录，重跑时只复用内容和元数据都未变化的结果。
-    keys = [sha256(json.dumps(article, sort_keys=True).encode("utf-8")).hexdigest() for article in articles]
+    # 新闻或摘要设置变化后重新生成。思考关闭时，强度设置不影响结果。
+    thinking_mode = THINKING["thinking"]["type"]
+    effort = REASONING_EFFORT if thinking_mode == "enabled" else None
+    settings = (MODEL, thinking_mode, effort, PROMPT_TEMPLATE, TAGS)
+    keys = [
+        sha256(json.dumps((settings, article), sort_keys=True).encode("utf-8")).hexdigest()
+        for article in articles
+    ]
     pending = [
         (index, key, article)
         for index, (key, article) in enumerate(zip(keys, articles), start=1)
