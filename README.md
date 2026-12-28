@@ -12,7 +12,7 @@ python -m venv .venv
 $env:DEEPSEEK_API_KEY = "你的 API Key"
 ```
 
-导出 PDF 需要 PATH 中有 Tectonic 或 XeLaTeX。
+导出 PDF 需要 Tectonic 或 XeLaTeX。除 PATH 外，Windows 下也会查找 `%LOCALAPPDATA%\Programs\Tectonic\tectonic.exe`。
 
 ## 运行
 

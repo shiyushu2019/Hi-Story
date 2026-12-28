@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -140,9 +141,14 @@ def issue_tex(day, summary, articles):
 
 
 def render_pdf(tex_path):
+    tectonic = shutil.which("tectonic")
+    if not tectonic and (local_app_data := os.environ.get("LOCALAPPDATA")):
+        installed = Path(local_app_data) / "Programs" / "Tectonic" / "tectonic.exe"
+        if installed.is_file():
+            tectonic = str(installed)
     with TemporaryDirectory(dir=tex_path.parent) as directory:
         build_dir = Path(directory)
-        if tectonic := shutil.which("tectonic"):
+        if tectonic:
             command = [tectonic, "--untrusted", "--outdir", str(build_dir), str(tex_path)]
             passes = 1
         elif xelatex := shutil.which("xelatex"):
