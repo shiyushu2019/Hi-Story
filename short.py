@@ -7,17 +7,11 @@ from tqdm import tqdm
 
 from common import (
     ARTICLE_REASONING_EFFORT,
-    ARTICLE_TEMPLATE,
-    BRIEF_PROMPT,
     CHECKPOINT_DIR,
     CONTEXT_BUDGET,
     DEFAULT_MAX_OUTPUT_TOKENS,
-    ENGLISH_ARTICLE_TEMPLATE,
-    ENGLISH_BRIEF_PROMPT,
-    ENGLISH_PROMPT_TEMPLATE,
     ENGLISH_SOURCE_IDS,
     ENGLISH_TAGS,
-    PROMPT_TEMPLATE,
     TAGS,
     deepseek_client,
     existing_short_checkpoint,
@@ -30,6 +24,14 @@ from common import (
     run_log,
     save_checkpoint,
     short_input_hash,
+)
+from prompt import (
+    ARTICLE_TEMPLATE,
+    BRIEF_PROMPT,
+    ENGLISH_ARTICLE_TEMPLATE,
+    ENGLISH_BRIEF_PROMPT,
+    ENGLISH_PROMPT_TEMPLATE,
+    PROMPT_TEMPLATE,
 )
 
 
