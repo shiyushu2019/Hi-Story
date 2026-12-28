@@ -41,9 +41,11 @@ class NewsLink:
 
 
 class ArticleParser(HTMLParser):
-    def __init__(self, body_markers):
+    def __init__(self, body_markers, *, skip_class=None):
         super().__init__(convert_charrefs=True)
         self.body_markers = body_markers
+        self.skip_class = skip_class
+        self.skip_depth = 0
         self.open_tags = []
         self.paragraphs = []
         self.parts = []
@@ -70,17 +72,21 @@ class ArticleParser(HTMLParser):
             self.has_media = True
         if tag not in VOID_TAGS:
             self.open_tags.append(tag)
+            if self.skip_class and not self.skip_depth and self.skip_class in (attributes.get("class") or "").split():
+                self.skip_depth = len(self.open_tags)
 
     def handle_endtag(self, tag):
         if tag not in self.open_tags:
             return
         while self.open_tags.pop() != tag:
             pass
+        if self.skip_depth > len(self.open_tags):
+            self.skip_depth = 0
         if tag in BLOCK_TAGS or not self.open_tags:
             self.finish_paragraph()
 
     def handle_data(self, data):
-        if self.open_tags and HIDDEN_TAGS.isdisjoint(self.open_tags):
+        if self.open_tags and not self.skip_depth and HIDDEN_TAGS.isdisjoint(self.open_tags):
             self.parts.append(data)
 
     def finish_paragraph(self):
@@ -124,8 +130,8 @@ def news_link(entry_url, href, title, published_at, *, content=None):
     return NewsLink(url, title, published_at, content)
 
 
-def parse_article_body(html, body_markers):
-    parser = ArticleParser(body_markers)
+def parse_article_body(html, body_markers, *, skip_class=None):
+    parser = ArticleParser(body_markers, skip_class=skip_class)
     parser.feed(html)
     parser.close()
     parser.finish_paragraph()
@@ -254,7 +260,7 @@ class Special:
 
     @staticmethod
     def cnn_article(html, link):
-        parser = parse_article_body(html, {"article__content"})
+        parser = parse_article_body(html, {"article__content"}, skip_class="related-content--video")
         return parser, article_published_at(parser, link.url), False
 
     @staticmethod

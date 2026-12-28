@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from functools import cache
 from math import ceil
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 
@@ -143,16 +143,13 @@ def parse_json_reply(content):
 def save_checkpoint(directory, day, data, *, suffix=""):
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / f"{day.isoformat()}{suffix}.json"
-    file = NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False)
-    temporary = Path(file.name)
-    try:
-        with file:
+    with TemporaryDirectory(dir=directory) as staging:
+        temporary = Path(staging) / destination.name
+        with temporary.open("w", encoding="utf-8") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
             file.write("\n")
         temporary.replace(destination)
-        log.debug("写入 %s", destination)
-    finally:
-        temporary.unlink(missing_ok=True)
+    log.debug("写入 %s", destination)
     return destination
 
 
@@ -361,7 +358,7 @@ PROMPT_TEMPLATE = (
     "2. 从给定的标签列表中选出最贴切的一个标签。\n"
     "3. 对照正文审查原标题。只有原标题存在明显的主观定性、夸大、博眼球，"
     "或把推测、指控写成已证实事实等问题时，才用原标题的语言拟一个简洁、客观的新标题。"
-    "新标题只写正文支持的信息，并保留必要的来源归属和不确定性。"
+    "新标题须概括摘要主旨，其中的核心事实须在摘要中交代。保留必要的来源归属和不确定性。"
     "原标题本身合适、原标题为空，或正文不足以支持改写时，new_title 返回 null。\n"
     "标签列表：{tags}\n"
     '只输出 JSON，字段为 {{"summary": "...", "tag": "...", "new_title": null}}。'
@@ -376,7 +373,8 @@ ENGLISH_PROMPT_TEMPLATE = (
     "Use neutral language and include only information supported by the article.\n"
     "2. Choose the best tag from the list and copy it exactly.\n"
     "3. Rewrite the headline in clear, neutral wording only if it is materially misleading, exaggerated, "
-    "sensational, or presents speculation or allegations as established facts. Use only facts supported by the article. "
+    "sensational, or presents speculation or allegations as established facts. "
+    "The revised headline must reflect the focus of the summary and state only key facts covered there. "
     "Return null when the headline is suitable or missing, or the article does not support a rewrite.\n"
     "Tags: {tags}\n"
     'Return only one JSON object with these fields: {{"summary": "...", "tag": "...", "new_title": null}}. '

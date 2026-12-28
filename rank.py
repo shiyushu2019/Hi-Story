@@ -65,6 +65,7 @@ DAILY_SUMMARY_PROMPT = (
     "重点稿件提供完整摘要时，用它核对细节和来源。"
     "优先考虑影响范围和后果，保留必要的来源归属和不确定性。"
     "综合多篇报道时，每项说法都要与材料中实际作出该表述的人或媒体对应。"
+    "关键数字保留出处和“至少”等限定词；同一事件有不同统计数字时，分别注明来源。"
     "只写材料支持的事实，避免重复罗列同一事件。"
     '只返回 JSON，格式为 {"summary":"..."}。'
 )
@@ -168,13 +169,16 @@ def compact_news_inputs(articles, *, ranks=None):
     if ranks is not None:
         details = []
         for row, story in zip(articles, stories, strict=True):
+            sources = row.get("sources") or [row]
+            story["sources"] = [source.get("source") or source["source_id"] for source in sources]
             if ranks[row["id"]] < 3 and row.get("summary"):
-                sources = row.get("sources") or [row]
-                story = {**story, "summary": row["summary"], "sources": [source.get("source") for source in sources]}
+                story = {**story, "summary": row["summary"]}
             details.append(story)
         yield "事件描述与重点稿摘要", details
     yield "标题和事件描述", stories
-    yield "仅标题", [{"id": row["id"], "title": row["title"]} for row in stories]
+    yield "标题和来源" if ranks is not None else "仅标题", [
+        {key: value for key, value in row.items() if key != "brief"} for row in stories
+    ]
 
 
 def request_news(client, prompt, inputs, validate, *, task, response_tokens):
@@ -366,8 +370,11 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
         if ranks[row["id"]] != 3 or key in sentences:
             continue
         english = all_english_sources(row.get("sources") or [row])
+        sentence = row.get("brief")
+        if not sentence and not row.get("summary"):
+            sentence = row["title"].strip().removesuffix(" – video")
         try:
-            sentences[key] = validate_sentence({"summary": row.get("brief")}, english=english)
+            sentences[key] = validate_sentence({"summary": sentence}, english=english)
         except ValueError:
             pending.append(row)
         else:
