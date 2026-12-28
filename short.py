@@ -1,15 +1,16 @@
 import argparse
 import json
-from datetime import datetime, timedelta
-from math import ceil
 
 from openai import APIError
 from tqdm import tqdm
 
 from common import (
-    BEIJING_TIME,
+    ARTICLE_TEMPLATE,
     CHECKPOINT_DIR,
-    DEEPSEEK_PRICES,
+    ENGLISH_ARTICLE_TEMPLATE,
+    ENGLISH_PROMPT_TEMPLATE,
+    ENGLISH_SOURCE_IDS,
+    ENGLISH_TAGS,
     MODEL,
     PROMPT_TEMPLATE,
     REASONING_EFFORT,
@@ -17,8 +18,9 @@ from common import (
     THINKING_ENABLED,
     deepseek_client,
     existing_short_checkpoint,
-    parse_date,
+    parse_date_range_args,
     parse_json_reply,
+    print_cost_estimate,
     save_checkpoint,
     short_input_hash,
 )
@@ -26,18 +28,16 @@ from common import (
 
 # 每篇约 300 个中文字或 150 个英文词的摘要及其他 JSON 字段。
 RESPONSE_TOKENS = 240
-# 每篇额外思考 tokens 的预算假设。
-THINKING_TOKENS = {"low": 300, "high": 700, "max": 2000}
-EFFORT_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
 
 
-def _build_prompt(news, title=""):
-    """把原标题、正文和标签枚举填入提示词模板。"""
-    return PROMPT_TEMPLATE.format(
-        tags=json.dumps(TAGS, ensure_ascii=False),
-        title=json.dumps(title, ensure_ascii=False),
-        news=news,
-    )
+def _build_messages(news, title="", *, english=False):
+    template = ENGLISH_PROMPT_TEMPLATE if english else PROMPT_TEMPLATE
+    article_template = ENGLISH_ARTICLE_TEMPLATE if english else ARTICLE_TEMPLATE
+    tags = list(ENGLISH_TAGS) if english else TAGS
+    return [
+        {"role": "system", "content": template.format(tags=json.dumps(tags, ensure_ascii=False))},
+        {"role": "user", "content": article_template.format(title=json.dumps(title, ensure_ascii=False), news=news)},
+    ]
 
 
 def parse_model_response(response):
@@ -48,18 +48,18 @@ def parse_model_response(response):
     return data
 
 
-def short(content, title=""):
+def short(content, title="", *, english=False):
     """返回 (摘要, 标签, 可选的新标题)。"""
     options = {}
     if THINKING_ENABLED and REASONING_EFFORT is not None:
         options["reasoning_effort"] = REASONING_EFFORT
     thinking_mode = "enabled" if THINKING_ENABLED else "disabled"
-    prompt = _build_prompt(content, title or "")
+    messages = _build_messages(content, title or "", english=english)
     client = deepseek_client()
     for attempt in range(2):
         resp = client.chat.completions.create(
             model=MODEL,
-            messages=[{"role": "user", "content": prompt}],
+            messages=messages,
             response_format={"type": "json_object"},
             extra_body={"thinking": {"type": thinking_mode}},
             **options,
@@ -70,11 +70,16 @@ def short(content, title=""):
         except ValueError:
             if attempt == 1:
                 raise
-            prompt += "\n回复必须是一个完整的 JSON 对象，JSON 前后不要加任何文字。"
+            if english:
+                messages[0]["content"] += "\nReturn a single valid JSON object with the requested fields."
+            else:
+                messages[0]["content"] += "\n回复必须是一个完整的 JSON 对象，JSON 前后不要加任何文字。"
 
     summary = data["summary"].strip()
     tag = data.get("tag")
     tag = tag.strip() if isinstance(tag, str) else None
+    if english and tag:
+        tag = ENGLISH_TAGS.get(tag.lower(), tag)
     if tag not in TAGS:
         tag = "其他"
     new_title = data.get("new_title")
@@ -83,36 +88,6 @@ def short(content, title=""):
     else:
         new_title = None
     return summary, tag, new_title
-
-
-def print_cost_estimate(articles):
-    pricing_model = "deepseek-flash" if MODEL == "deepseek-v4-flash" else MODEL
-    prices = DEEPSEEK_PRICES.get(pricing_model)
-    if prices is None:
-        raise ValueError(f"common.py 中缺少模型 {MODEL} 的定价")
-
-    input_tokens = 0
-    for article in articles:
-        prompt = _build_prompt(article["content"], article.get("title") or "")
-        non_ascii = sum(not char.isascii() for char in prompt)
-        # 中文字符约 0.6 token，英文字符约 0.3 token，另预留消息格式开销。
-        input_tokens += ceil(0.3 * (len(prompt) + non_ascii)) + 12
-
-    effort_label = "关闭"
-    thinking_tokens = 0
-    if THINKING_ENABLED:
-        effort = REASONING_EFFORT or "high"
-        effort_label = EFFORT_ALIASES.get(effort, effort)
-        if effort_label not in THINKING_TOKENS:
-            raise ValueError(f"未知思考强度 {effort}")
-        thinking_tokens = len(articles) * THINKING_TOKENS[effort_label]
-    output_tokens = len(articles) * RESPONSE_TOKENS + thinking_tokens
-    estimates = [
-        f"{period} ¥{(input_tokens * rate['cache_miss'] + output_tokens * rate['output']) / 1_000_000:.4f}"
-        for period, rate in prices.items()
-    ]
-    print(f"预计花费（{len(articles)} 次请求，思考 {effort_label}）  {' / '.join(estimates)}")
-    print(f"预计输入 {input_tokens:,} tokens（按缓存未命中），输出 {output_tokens:,} tokens（含思考 {thinking_tokens:,}）", flush=True)
 
 
 def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
@@ -145,7 +120,17 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
     reused = len(articles) - len(pending)
     if reused:
         print(f"已复用 {reused} 条落盘结果，剩余 {len(pending)} 条")
-    print_cost_estimate([article for _, _, article in pending if article["content"].strip()])
+    billable = [article for _, _, article in pending if article["content"].strip()]
+    print_cost_estimate(
+        (
+            _build_messages(
+                article["content"], article.get("title") or "", english=article.get("source_id") in ENGLISH_SOURCE_IDS
+            )
+            for article in billable
+        ),
+        len(billable) * RESPONSE_TOKENS,
+        effort=(REASONING_EFFORT or "high") if THINKING_ENABLED else None,
+    )
     if estimate_only:
         return None
 
@@ -158,7 +143,9 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             summary, tag, new_title = None, None, None
             if content.strip():
                 try:
-                    summary, tag, new_title = short(content, original_title or "")
+                    summary, tag, new_title = short(
+                        content, original_title or "", english=article.get("source_id") in ENGLISH_SOURCE_IDS
+                    )
                 except (APIError, ValueError) as error:
                     if getattr(error, "status_code", None) in {401, 402, 403, 404, 429}:
                         raise RuntimeError(f"摘要请求中止（{error}）") from error
@@ -182,13 +169,14 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="将每日采集的新闻整理为摘要 JSON")
-    parser.add_argument("--date", type=parse_date, metavar="YYYY-MM-DD", help="处理日期，默认北京时间昨天")
     parser.add_argument("--estimate-only", action="store_true", help="仅估算费用")
-    args = parser.parse_args(argv)
-    day = args.date or (datetime.now(BEIJING_TIME).date() - timedelta(days=1))
-    destination = summarize_day(day, estimate_only=args.estimate_only)
-    if destination is not None:
-        print(f"已保存摘要至 {destination}")
+    args, days = parse_date_range_args(parser, argv)
+    for day in days:
+        if args.estimate_only:
+            print(f"[COST] 摘要费用估算 {day}")
+        destination = summarize_day(day, estimate_only=args.estimate_only)
+        if destination is not None:
+            print(f"已保存摘要至 {destination}")
 
 
 if __name__ == "__main__":

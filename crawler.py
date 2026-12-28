@@ -1,3 +1,4 @@
+import argparse
 import gzip
 import http.client
 import json
@@ -14,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urldefrag, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from common import BEIJING_TIME, CHECKPOINT_DIR, NEWS_PROXY_URL, NEWS_SOURCES, save_checkpoint
+from common import BEIJING_TIME, CHECKPOINT_DIR, NEWS_PROXY_URL, NEWS_SOURCES, parse_date_range_args, save_checkpoint
 
 
 USER_AGENT = "HiStoryBot/0.1"
@@ -151,7 +152,7 @@ class Special:
         r'<a href="(?P<url>[^"]+)" class="fc-item__link"[^>]*>(?P<title>.*?)</a>',
         re.DOTALL,
     )
-    UN_STORY = re.compile(r"""<a\b[^>]*\bhref=["']((?:https://news\.un\.org)?/zh/story/\d{4}/\d{2}/\d+)["']""")
+    UN_STORY = re.compile(r"""<a\b[^>]*\bhref=["']((?:https://news\.un\.org)?/en/story/\d{4}/\d{2}/\d+)["']""")
     UN_DATE = re.compile(r'<time datetime="([^"]+)" class="datetime">')
     UN_NEXT = re.compile(r'<a href="(\?page=\d+)"[^>]*\brel="next"')
     MONTHS = (
@@ -341,7 +342,7 @@ class Special:
 
 SOURCE_HANDLERS = {
     "chinanews": (Special.chinanews_links, Special.chinanews_article),
-    "un_news_zh": (Special.un_news_links, Special.un_news_article),
+    "un_news_en": (Special.un_news_links, Special.un_news_article),
     "cnn": (Special.cnn_links, Special.cnn_article),
     "guardian": (Special.guardian_links, Special.guardian_article),
     "who_don": (Special.who_links, Special.who_article),
@@ -397,8 +398,7 @@ def crawl_source(source, day):
     return articles
 
 
-def main(checkpoint_dir=CHECKPOINT_DIR):
-    day = datetime.now(BEIJING_TIME).date() - timedelta(days=1)
+def crawl_day(day, checkpoint_dir=CHECKPOINT_DIR):
     active_sources = [source for source in NEWS_SOURCES if source.get("enable", False)]
     if not active_sources:
         raise RuntimeError("没有启用的新闻源，请在 common.py 中设置 enable")
@@ -412,6 +412,14 @@ def main(checkpoint_dir=CHECKPOINT_DIR):
     articles.sort(key=lambda article: article["published_at"], reverse=True)
     destination = save_checkpoint(checkpoint_dir, day, articles)
     print(f"已保存 {len(articles)} 篇至 {destination}")
+    return destination
+
+
+def main(checkpoint_dir=CHECKPOINT_DIR, *, argv=None):
+    parser = argparse.ArgumentParser(description="按日期采集新闻")
+    _, days = parse_date_range_args(parser, argv)
+    for day in days:
+        destination = crawl_day(day, checkpoint_dir)
     return destination
 
 
