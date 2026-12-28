@@ -2,6 +2,7 @@ import argparse
 import json
 import re
 from collections import Counter
+from statistics import median
 
 from openai import APIError
 
@@ -25,6 +26,7 @@ from common import (
 
 SENTENCE_CHAR_LIMIT = 120
 ENGLISH_SENTENCE_WORD_LIMIT = 35
+RANKING_ROUNDS = 3
 SENTENCE_END = re.compile(r"""[。！？!?]|\.(?=\s|["'”’」』）)\]]|$)""")
 ABBREVIATION = re.compile(
     r"\b(?:(?:[A-Za-z]\.){2,}|(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|Gov|Sen|Rep|Gen|Lt|Col|Sgt|Capt|Maj|Mt|No)\.)"
@@ -80,10 +82,14 @@ def validate_ranks(data, ids):
         ranks[id_] = rank
     if ranks.keys() != ids:
         raise ValueError(f"响应缺少 {len(ids) - len(ranks)} 个 ID")
-    counts = Counter(ranks.values())
-    if not 1 <= counts[1] <= min(3, len(ids)) or abs(counts[2] - counts[3]) > 1:
-        raise ValueError(f"各级数量不合要求（1 级 {counts[1]}、2 级 {counts[2]}、3 级 {counts[3]}）")
+    validate_rank_counts(ranks)
     return ranks
+
+
+def validate_rank_counts(ranks):
+    counts = Counter(ranks.values())
+    if not 1 <= counts[1] <= min(3, len(ranks)) or abs(counts[2] - counts[3]) > 1:
+        raise ValueError(f"各级数量不合要求（1 级 {counts[1]}、2 级 {counts[2]}、3 级 {counts[3]}）")
 
 
 def validate_sentence(data, *, english=False):
@@ -142,6 +148,22 @@ def request_full_news(client, prompt, articles, validate, *, task, response_toke
     raise OverflowError(f"{count} 条新闻即使用标题也无法完成单次{task}（{last_error}）") from last_error
 
 
+def combine_ranks(ballots):
+    def importance(id_):
+        grades = [ballot[id_] for ballot in ballots]
+        return median(grades), sum(grades), id_
+
+    # 以三轮各级条数的中位数定配额，再按重要性依次分配。
+    counts = [Counter(ballot.values()) for ballot in ballots]
+    first = median(count[1] for count in counts)
+    second = median(count[2] for count in counts)
+    ids = sorted(ballots[0], key=importance)
+    levels = [1] * first + [2] * second + [3] * (len(ids) - first - second)
+    ranks = dict(zip(ids, levels, strict=True))
+    validate_rank_counts(ranks)
+    return ranks
+
+
 def rank_articles(client, articles):
     count = len(articles)
     quotas = []
@@ -151,10 +173,16 @@ def rank_articles(client, articles):
     prompt = f"{RANK_PROMPT}\n共 {count} 条。请选择以下一组数量：{'；'.join(quotas)}。"
     ids = {row["id"] for row in articles}
     max_tokens = min(384_000, max(DEFAULT_MAX_OUTPUT_TOKENS, 16_384 + 20 * count))
-    return request_full_news(
-        client, prompt, articles, lambda data: validate_ranks(data, ids),
-        task="全量排名", response_tokens=16 + 14 * count, max_tokens=max_tokens,
-    )
+    ballots = []
+    for round_number in range(1, RANKING_ROUNDS + 1):
+        ranks = request_full_news(
+            client, prompt, articles, lambda data: validate_ranks(data, ids),
+            task=f"全量排名第 {round_number} 轮", response_tokens=16 + 14 * count, max_tokens=max_tokens,
+        )
+        if ranks in ballots:
+            return ranks
+        ballots.append(ranks)
+    return combine_ranks(ballots)
 
 
 def validate_daily_summary(data):
@@ -221,7 +249,7 @@ def load_rank_progress(path, articles):
     def fingerprint(sentence_prompt):
         config = (
             MODEL, THINKING_ENABLED, REASONING_EFFORT, RANK_PROMPT, sentence_prompt,
-            ENGLISH_SENTENCE_PROMPT, sorted(ENGLISH_SOURCE_IDS), DAILY_SUMMARY_PROMPT,
+            ENGLISH_SENTENCE_PROMPT, sorted(ENGLISH_SOURCE_IDS), DAILY_SUMMARY_PROMPT, RANKING_ROUNDS,
         )
         if any(
             article["source_id"] in ENGLISH_SOURCE_IDS

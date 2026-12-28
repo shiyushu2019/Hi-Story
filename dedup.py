@@ -1,6 +1,7 @@
 import argparse
 import json
 from collections import Counter
+from itertools import combinations
 
 from openai import APIError
 
@@ -89,6 +90,32 @@ def dedup_inputs(articles):
     ]
 
 
+def majority_groups(ballots, right_ids):
+    memberships = [
+        {id_: index for index, group in enumerate(ballot) for id_ in group}
+        for ballot in ballots
+    ]
+    candidates = set()
+    for votes in combinations(memberships, 3):
+        # 同一组成员在三轮里都被归在一起。
+        groups = {}
+        for id_ in votes[0].keys() & votes[1].keys() & votes[2].keys():
+            signature = tuple(vote[id_] for vote in votes)
+            groups.setdefault(signature, []).append(id_)
+        candidates.update(tuple(sorted(group)) for group in groups.values() if len(group) > 1)
+
+    results = []
+    used = set()
+    # 重叠时优先保留较大的确认组，避免把重叠组直接串成一组。
+    for candidate in sorted(candidates, key=lambda group: (-len(group), group)):
+        members = set(candidate) - used
+        if len(members) < 2 or (right_ids and (members.isdisjoint(right_ids) or members <= right_ids)):
+            continue
+        results.append(sorted(members))
+        used.update(members)
+    return sorted(results)
+
+
 def request_groups(client, left, right):
     articles = (*left, *right)
     ids = {article["id"] for article in articles}
@@ -96,12 +123,21 @@ def request_groups(client, left, right):
     prompt = DEDUP_PROMPT
     if right_ids:
         prompt += f"\n只返回同时包含左右两批 ID 的重复组。右批 ID 为 {sorted(right_ids)}。"
-    return request_model_json(
-        client, prompt, dedup_inputs(articles), lambda data: validate_groups(data, ids, right_ids),
-        label=f"{'跨批' if right_ids else ''}重复识别（{len(articles)} 条）",
-        response_tokens=20 + 4 * len(articles), article_count=len(articles),
-        input_budget=MAX_INPUT_BYTES, effort="high",
-    )
+    materials = dedup_inputs(articles)
+    task = "跨批重复识别" if right_ids else "重复识别"
+    ballots = []
+    for round_number in range(1, 5):
+        groups = request_model_json(
+            client, prompt, materials, lambda data: validate_groups(data, ids, right_ids),
+            label=f"{task}第 {round_number} 轮（{len(articles)} 条）",
+            response_tokens=20 + 4 * len(articles), article_count=len(articles),
+            input_budget=MAX_INPUT_BYTES, effort="high",
+        )
+        groups = sorted(sorted(group) for group in groups)
+        if round_number < 4 and groups in ballots:
+            return groups
+        ballots.append(groups)
+    return majority_groups(ballots, right_ids)
 
 
 def find_groups(client, left, right=()):
