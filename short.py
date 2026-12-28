@@ -99,7 +99,7 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             cached["source_sha256"] = json_sha256(article)
     reused = len(articles) - len(pending)
     if reused:
-        print(f"已复用 {reused} 条落盘结果，剩余 {len(pending)} 条")
+        print(f"摘要复用 {reused} 条，待处理 {len(pending)} 条")
     billable = [article for _, _, article in pending if article["content"].strip()]
     print_cost_estimate(
         (
@@ -109,6 +109,7 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             for article in billable
         ),
         len(billable) * RESPONSE_TOKENS,
+        label=f"摘要 {day}",
         effort=ARTICLE_REASONING_EFFORT,
         max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
     )
@@ -129,9 +130,9 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
                     )
                 except (APIError, EOFError, OverflowError, ValueError) as error:
                     if getattr(error, "status_code", None) in {401, 402, 403, 404, 429}:
-                        raise RuntimeError(f"摘要请求中止（{error}）") from error
+                        raise RuntimeError(f"摘要请求中止：{error}") from error
                     result["summary_error"] = str(error)
-                    tqdm.write(f"第 {index} 条摘要生成失败 {article.get('url', '')}（{error}）", file=progress.fp)
+                    tqdm.write(f"摘要第 {index} 条失败：{error} · {article.get('url', '')}", file=progress.fp)
             if new_title:
                 result["title"] = new_title
             result.update(
@@ -154,8 +155,6 @@ def main(argv=None):
     parser.add_argument("--estimate-only", action="store_true", help="仅估算费用")
     args, days = parse_date_range_args(parser, argv)
     for day in days:
-        if args.estimate_only:
-            print(f"[COST] 摘要费用估算 {day}")
         destination = summarize_day(day, estimate_only=args.estimate_only)
         if destination is not None:
             print(f"已保存摘要至 {destination}")

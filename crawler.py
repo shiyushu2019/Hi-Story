@@ -384,7 +384,7 @@ def crawl_source(source, day):
     find_links, parse_article = SOURCE_HANDLERS[source["id"]]
     links = find_links(opener, source["entry_url"], day)
     unique_links = {link.url: link for link in links}
-    print(f"{source['name']} {day} 找到 {len(unique_links)} 个候选条目", flush=True)
+    print(f"{day} · {source['name']} · {len(unique_links)} 条候选", flush=True)
 
     articles = []
     failures = []

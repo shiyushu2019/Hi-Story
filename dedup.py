@@ -132,7 +132,7 @@ def request_groups(client, left, right):
     for round_number in range(1, DEDUP_ROUNDS + 1):
         groups = request_model_json(
             client, prompt, materials, lambda data: validate_groups(data, ids, right_ids),
-            label=f"{task}第 {round_number} 轮（{len(articles)} 条）",
+            label=f"{task}第 {round_number} 轮 · {len(articles)} 条",
             response_tokens=20 + 4 * len(articles), article_count=len(articles),
             input_budget=MAX_INPUT_BYTES, effort="high",
         )
@@ -175,7 +175,7 @@ def synthesize(client, articles, *, english=None):
     try:
         return request_model_json(
             client, prompt, dedup_inputs(articles), validate_story,
-            label=f"综合稿（{len(articles)} 条来源）", response_tokens=260,
+            label=f"综合稿 · {len(articles)} 条来源", response_tokens=260,
             article_count=len(articles), input_budget=MAX_INPUT_BYTES,
             effort=ARTICLE_REASONING_EFFORT, english=english,
         )
@@ -248,7 +248,7 @@ def deduplicate_day(day, checkpoint_dir=CHECKPOINT_DIR):
 
     results = merge_articles(deepseek_client(), rows) if len(rows) > 1 else rows
     destination = save_checkpoint(checkpoint_dir, day, results, suffix="_dedup")
-    print(f"{len(rows)} 条合并为 {len(results)} 条，已保存至 {destination}")
+    print(f"去重 {len(rows)} → {len(results)} 条 · {destination}")
     return destination
 
 

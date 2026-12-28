@@ -185,7 +185,7 @@ def output_day(day, checkpoint_dir=CHECKPOINT_DIR, output_dir=OUTPUT_DIR):
     tex_path = output_dir / f"{day.isoformat()}.tex"
     tex_path.write_text(issue_tex(day, summary, articles), encoding="utf-8", newline="\n")
     pdf_path = render_pdf(tex_path)
-    print(f"已保存 {tex_path} 和 {pdf_path}")
+    print(f"已导出 {pdf_path} 和同名 .tex")
     return tex_path, pdf_path
 
 

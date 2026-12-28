@@ -80,7 +80,7 @@ def parse_json_reply(content):
     try:
         data = json.loads(fenced[1] if fenced else text)
     except json.JSONDecodeError as error:
-        raise ValueError(f"模型返回无效 JSON（{error}）") from error
+        raise ValueError(f"模型返回无效 JSON：{error}") from error
     if not isinstance(data, dict):
         raise ValueError("模型返回的 JSON 不是对象")
     return data
@@ -160,12 +160,16 @@ THINKING_TOKENS = {"low": 300, "high": 700, "max": 2000}
 EFFORT_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
 
 
-def print_cost_estimate(request_texts, response_tokens, *, effort=None, label="", article_count=0, max_tokens=None):
+def model_material_text(material):
+    return material if isinstance(material, str) else json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+
+
+def print_cost_estimate(request_inputs, response_tokens, *, effort=None, label, article_count=0, max_tokens=None):
     requests = 0
     input_tokens = 0
-    for prompt, material in request_texts:
+    for prompt, material in request_inputs:
         requests += 1
-        for text in (prompt, material):
+        for text in (prompt, model_material_text(material)):
             non_ascii = sum(not char.isascii() for char in text)
             # 粗估英文字符 0.3 token、非 ASCII 字符 0.6 token，再计消息格式。
             input_tokens += ceil(0.3 * (len(text) + non_ascii)) + 12
@@ -176,7 +180,6 @@ def print_cost_estimate(request_texts, response_tokens, *, effort=None, label=""
     output_tokens = response_tokens + thinking_tokens
     if max_tokens is not None:
         output_tokens = min(output_tokens, max_tokens * requests)
-        thinking_tokens = max(0, output_tokens - response_tokens)
 
     prices = DEEPSEEK_PRICES.get(MODEL, {})
     estimates = [
@@ -184,13 +187,7 @@ def print_cost_estimate(request_texts, response_tokens, *, effort=None, label=""
         for period, rate in prices.items()
     ]
     price_text = " / ".join(estimates) if estimates else f"未配置 {MODEL} 单价"
-    prefix = f"{label} " if label else ""
-    print(f"[COST] {prefix}预计花费（{requests} 次请求，思考 {effort_label}）  {price_text}")
-    print(
-        f"[COST] 预计输入 {input_tokens:,} tokens（按缓存未命中），"
-        f"输出 {output_tokens:,} tokens（含思考 {thinking_tokens:,}）",
-        flush=True,
-    )
+    print(f"[COST] {label} | {requests} 次请求 | 思考 {effort_label} | 预计 {price_text}", flush=True)
 
 
 def request_model_json(
@@ -199,8 +196,7 @@ def request_model_json(
 ):
     from openai import BadRequestError
 
-    if not isinstance(material, str):
-        material = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+    material = model_material_text(material)
     material_bytes = len(material.encode("utf-8"))
     if input_budget is None:
         input_budget = CONTEXT_BUDGET - max_tokens
@@ -208,10 +204,10 @@ def request_model_json(
     options = {"reasoning_effort": effort} if effort else {}
     for attempt in range(attempts):
         if len(system_prompt.encode("utf-8")) + material_bytes > input_budget:
-            raise OverflowError(f"{label}输入超过单次请求预算")
+            raise OverflowError(f"{label}：输入超过单次请求预算")
         if response_tokens is not None:
             print_cost_estimate(
-                ((system_prompt, material),), response_tokens, effort=effort, label=f"{label}重试" if attempt else label,
+                ((system_prompt, material),), response_tokens, effort=effort, label=f"{label} 重试" if attempt else label,
                 article_count=article_count, max_tokens=max_tokens,
             )
         try:
@@ -231,16 +227,16 @@ def request_model_json(
             if error.code == "context_length_exceeded" or any(
                 term in detail for term in ("context length", "context window", "too many tokens", "maximum context")
             ):
-                raise OverflowError(f"{label}上下文超限") from error
+                raise OverflowError(f"{label}：上下文超限") from error
             raise
         choice = response.choices[0] if response.choices else None
         if choice is not None and choice.finish_reason == "length":
-            raise EOFError(f"{label}的模型响应达到输出长度限制")
+            raise EOFError(f"{label}：模型输出截断")
         try:
             return validate(parse_json_reply(choice.message.content if choice else None))
         except ValueError as error:
             if attempt + 1 == attempts:
-                raise ValueError(f"{label}的模型响应校验失败（{error}）") from error
+                raise ValueError(f"{label}：{error}") from error
             correction = (
                 "Check all requested constraints, then return a single valid JSON object."
                 if english else f"上次响应校验失败：{error}。请按要求返回一个完整的 JSON 对象。"

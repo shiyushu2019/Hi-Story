@@ -19,6 +19,7 @@ from common import (
     json_sha256,
     load_articles,
     parse_date_range_args,
+    print_cost_estimate,
     request_model_json,
     save_checkpoint,
 )
@@ -26,6 +27,7 @@ from common import (
 
 SENTENCE_CHAR_LIMIT = 120
 ENGLISH_SENTENCE_WORD_LIMIT = 35
+SENTENCE_RESPONSE_TOKENS = 80
 RANKING_ROUNDS = 3
 # 排名进度的指纹格式变化时加一，使旧进度文件失效。
 PROGRESS_VERSION = 2
@@ -91,7 +93,7 @@ def validate_ranks(data, ids):
 def validate_rank_counts(ranks):
     counts = Counter(ranks.values())
     if not 1 <= counts[1] <= min(3, len(ranks)) or abs(counts[2] - counts[3]) > 1:
-        raise ValueError(f"各级数量不合要求（1 级 {counts[1]}、2 级 {counts[2]}、3 级 {counts[3]}）")
+        raise ValueError(f"排名配额不符：1 级 {counts[1]} 条，2 级 {counts[2]} 条，3 级 {counts[3]} 条")
 
 
 def validate_sentence(data, *, english=False):
@@ -136,18 +138,14 @@ def request_full_news(client, prompt, articles, validate, *, task, response_toke
     count = len(articles)
     for label, materials in full_news_inputs(articles):
         try:
-            result = request_model_json(
+            return request_model_json(
                 client, prompt, materials, validate,
-                label=f"{task}（{label}，{count} 条）", response_tokens=response_tokens,
+                label=f"{task} · {count} 条 · {label}", response_tokens=response_tokens,
                 article_count=count, effort="high", max_tokens=max_tokens,
             )
         except OverflowError as error:
             last_error = error
-            continue
-        if materials is not articles:
-            print(f"{task}使用压缩材料（{label}，仍包含全部 {count} 条）")
-        return result
-    raise OverflowError(f"{count} 条新闻即使用标题也无法完成单次{task}（{last_error}）") from last_error
+    raise OverflowError(f"{task}：{count} 条新闻的标题仍超出单次上下文") from last_error
 
 
 def combine_ranks(ballots):
@@ -195,14 +193,18 @@ def validate_daily_summary(data):
     return summary.strip()
 
 
-def rewrite_sentence(client, article):
-    id_ = article["id"]
+def sentence_input(article):
     english = all_english_sources(article.get("sources") or [article])
     prompt = ENGLISH_SENTENCE_PROMPT if english else SENTENCE_PROMPT
-    material = {"id": id_, "title": article["title"], "summary": article.get("summary")}
+    material = [{"id": article["id"], "title": article["title"], "summary": article.get("summary")}]
+    return prompt, material, english
+
+
+def rewrite_sentence(client, article):
+    prompt, material, english = sentence_input(article)
     return request_model_json(
-        client, prompt, [material], lambda data: validate_sentence(data, english=english),
-        label=f"一句话改写（ID {id_}）", response_tokens=80,
+        client, prompt, material, lambda data: validate_sentence(data, english=english),
+        label=f"简讯 ID {article['id']}",
         effort=ARTICLE_REASONING_EFFORT, english=english, attempts=4,
     )
 
@@ -293,19 +295,18 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
     if not articles:
         destination = save_checkpoint(checkpoint_dir, day, {"summary": "", "articles": []}, suffix="_rank")
         progress_path.unlink(missing_ok=True)
-        print(f"当天没有新闻，已保存至 {destination}")
+        print(f"排名 {day} · 0 条 → {destination}")
         return destination
 
     progress = load_rank_progress(progress_path, articles)
     if progress["ranks"] is None:
-        print(f"正在比较 {len(articles)} 条新闻的重要性", flush=True)
         ranks = rank_articles(deepseek_client(), articles)
         progress["ranks"] = [{"id": id_, "rank": rank} for id_, rank in ranks.items()]
         save_checkpoint(checkpoint_dir, day, progress, suffix=progress_suffix)
     else:
         ranks = validate_ranks({"ranks": progress["ranks"]}, {row["id"] for row in articles})
         reused = sum(sentence is not None for sentence in progress["sentences"].values())
-        print(f"已复用排名及 {reused} 条一句话新闻", flush=True)
+        print(f"复用排名和 {reused} 条简讯", flush=True)
 
     if "summary" not in progress:
         progress["summary"] = request_full_news(
@@ -315,12 +316,17 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
         save_checkpoint(checkpoint_dir, day, progress, suffix=progress_suffix)
 
     sentences = progress["sentences"]
+    pending = [row for row in articles if ranks[row["id"]] == 3 and str(row["id"]) not in sentences]
+    if pending:
+        print_cost_estimate(
+            ((prompt, material) for prompt, material, _ in map(sentence_input, pending)),
+            len(pending) * SENTENCE_RESPONSE_TOKENS,
+            effort=ARTICLE_REASONING_EFFORT, label=f"简讯 {day} · 不含重试",
+            max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
+        )
     counts = Counter(ranks.values())
-    remaining = counts[3] - len(sentences)
-    if remaining:
-        print(f"正在逐条生成 {remaining} 条一句话新闻", flush=True)
     results = []
-    skipped = []
+    skipped = 0
     for row in articles:
         id_ = row["id"]
         level = ranks[id_]
@@ -331,7 +337,7 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
             for source in sources:
                 source["content"] = originals[article_key(source)]["content"]
                 if not source["content"].strip():
-                    print(f"ID {id_} 的来源原文正文为空 {source['url']}")
+                    print(f"ID {id_} 原文为空 · {source['url']}")
             row["content"] = sources[0]["content"]
         elif level == 3:
             key = str(id_)
@@ -340,10 +346,10 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
                     sentences[key] = rewrite_sentence(deepseek_client(), row)
                 except (EOFError, OverflowError, ValueError) as error:
                     sentences[key] = None
-                    print(f"跳过 ID {id_}（{error}）", flush=True)
+                    print(f"跳过 {error}", flush=True)
                 save_checkpoint(checkpoint_dir, day, progress, suffix=progress_suffix)
             if sentences[key] is None:
-                skipped.append(id_)
+                skipped += 1
                 continue
             row["summary"] = sentences[key]
             row.pop("title")
@@ -356,9 +362,8 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
         checkpoint_dir, day, {"summary": progress["summary"], "articles": results}, suffix="_rank",
     )
     progress_path.unlink(missing_ok=True)
-    print(f"已保存至 {destination}（1 级 {counts[1]} 条，2 级 {counts[2]} 条，3 级 {counts[3] - len(skipped)} 条）")
-    if skipped:
-        print(f"跳过 {len(skipped)} 条未通过一句话校验的新闻（ID {', '.join(map(str, skipped))}）")
+    skipped_text = f" · 跳过 {skipped}" if skipped else ""
+    print(f"要闻 {counts[1]} · 摘要 {counts[2]} · 简讯 {counts[3] - skipped}{skipped_text} → {destination}")
     return destination
 
 
