@@ -2,6 +2,7 @@ import argparse
 import gzip
 import http.client
 import json
+import logging
 import re
 import xml.etree.ElementTree as ET
 import zlib
@@ -16,7 +17,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urldefrag, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from common import BEIJING_TIME, CHECKPOINT_DIR, NEWS_PROXY_URL, NEWS_SOURCES, parse_date_range_args, save_checkpoint
+from common import BEIJING_TIME, CHECKPOINT_DIR, NEWS_PROXY_URL, NEWS_SOURCES, parse_date_range_args, run_log, save_checkpoint
+
+
+log = logging.getLogger("hi_story.crawler")
 
 
 USER_AGENT = "HiStoryBot/0.1"
@@ -89,6 +93,7 @@ class ArticleParser(HTMLParser):
 def fetch_text(opener, url):
     request = Request(url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
     for attempt in range(1, 4):
+        log.debug("GET %s · 第 %d/3 次", url, attempt)
         try:
             with opener.open(request, timeout=15) as response:
                 data = response.read()
@@ -101,9 +106,11 @@ def fetch_text(opener, url):
                 try:
                     return data.decode(charset, errors="replace")
                 except LookupError:
+                    log.warning("未知编码 %s，改用 UTF-8 · %s", charset, url)
                     return data.decode("utf-8", errors="replace")
         except (http.client.HTTPException, OSError, EOFError, zlib.error) as error:
             retryable = not isinstance(error, HTTPError) or error.code in RETRYABLE_STATUS
+            log.warning("请求失败 · 第 %d/3 次 · %s · %s", attempt, url, error)
             if not retryable or attempt == 3:
                 raise RuntimeError(f"请求失败 {url} ({error})") from error
             sleep(attempt)
@@ -382,8 +389,10 @@ def crawl_source(source, day):
     proxies = dict.fromkeys(("http", "https"), NEWS_PROXY_URL) if source["use_proxy"] else {}
     opener = build_opener(ProxyHandler(proxies))
     find_links, parse_article = SOURCE_HANDLERS[source["id"]]
+    log.info("%s · %s · 代理 %s · %s", day, source["id"], source["use_proxy"], source["entry_url"])
     links = find_links(opener, source["entry_url"], day)
     unique_links = {link.url: link for link in links}
+    log.info("%s · %d 条候选", source["id"], len(unique_links))
     print(f"{day} · {source['name']} · {len(unique_links)} 条候选", flush=True)
 
     articles = []
@@ -396,9 +405,11 @@ def crawl_source(source, day):
                 if article is not None:
                     articles.append(article)
             except RuntimeError as error:
+                log.warning("%s · %s", source["id"], error)
                 failures.append(str(error))
     if failures:
         raise RuntimeError(f"{source['name']}有 {len(failures)} 篇采集失败\n" + "\n".join(failures))
+    log.info("%s · 保留 %d 条", source["id"], len(articles))
     return articles
 
 
@@ -429,6 +440,7 @@ def main(checkpoint_dir=CHECKPOINT_DIR, *, argv=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        with run_log("crawler"):
+            main()
     except RuntimeError as error:
         raise SystemExit(str(error)) from None

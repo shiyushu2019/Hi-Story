@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 
 from openai import APIError
 from tqdm import tqdm
@@ -24,9 +25,13 @@ from common import (
     parse_date_range_args,
     print_cost_estimate,
     request_model_json,
+    run_log,
     save_checkpoint,
     short_input_hash,
 )
+
+
+log = logging.getLogger("hi_story.short")
 
 
 # 每篇约 300 个中文字或 150 个英文词的摘要及其他 JSON 字段。
@@ -38,6 +43,7 @@ def summary_input(news, title="", *, english=False):
     budget = CONTEXT_BUDGET - DEFAULT_MAX_OUTPUT_TOKENS - 8192
     encoded = news.encode("utf-8")
     if len(encoded) > budget:
+        log.info("压缩超长摘要原文 · %d → %d 字节", len(encoded), budget)
         tail = budget // 4
         beginning = encoded[:budget - tail].decode("utf-8", errors="ignore")
         ending = encoded[-tail:].decode("utf-8", errors="ignore")
@@ -98,6 +104,7 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
         elif "source_sha256" not in cached:
             cached["source_sha256"] = json_sha256(article)
     reused = len(articles) - len(pending)
+    log.info("%s · 复用 %d 条 · 待处理 %d 条 · 仅估算 %s", day, reused, len(pending), estimate_only)
     if reused:
         print(f"摘要复用 {reused} 条，待处理 {len(pending)} 条")
     billable = [article for _, _, article in pending if article["content"].strip()]
@@ -125,14 +132,20 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             summary, tag, new_title = None, None, None
             if content.strip():
                 try:
-                    summary, tag, new_title = short(
-                        content, original_title or "", english=article.get("source_id") in ENGLISH_SOURCE_IDS
+                    english = article.get("source_id") in ENGLISH_SOURCE_IDS
+                    log.debug(
+                        "%s · 第 %d 条 · %s · 提示词 %s",
+                        day, index, article.get("url"), "英文" if english else "中文",
                     )
+                    summary, tag, new_title = short(content, original_title or "", english=english)
                 except (APIError, EOFError, OverflowError, ValueError) as error:
                     if getattr(error, "status_code", None) in {401, 402, 403, 404, 429}:
                         raise RuntimeError(f"摘要请求中止：{error}") from error
                     result["summary_error"] = str(error)
+                    log.warning("%s · 第 %d 条失败 · %s", day, index, type(error).__name__)
                     tqdm.write(f"摘要第 {index} 条失败：{error} · {article.get('url', '')}", file=progress.fp)
+            else:
+                log.debug("第 %d 条原文为空，跳过模型请求", index)
             if new_title:
                 result["title"] = new_title
             result.update(
@@ -162,7 +175,8 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        with run_log("short"):
+            main()
     except KeyboardInterrupt:
         raise SystemExit("已中断，重新运行可从已保存的摘要继续。") from None
     except (OSError, ValueError, RuntimeError) as error:

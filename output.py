@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import os
 import re
 import shutil
@@ -9,7 +10,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import quote, urlsplit
 
-from common import BEIJING_TIME, CHECKPOINT_DIR, parse_date_range_args
+from common import BEIJING_TIME, CHECKPOINT_DIR, parse_date_range_args, run_log
+
+
+log = logging.getLogger("hi_story.output")
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
@@ -159,8 +163,10 @@ def render_pdf(tex_path):
             passes = 2
         else:
             raise RuntimeError(f"已保存 {tex_path}。请安装 Tectonic 或 XeLaTeX 并加入 PATH 后重跑。")
+        log.info("编译 %s · %s · %d 遍", tex_path.name, command[0], passes)
         for _ in range(passes):
             result = subprocess.run(command, cwd=build_dir, capture_output=True, encoding="utf-8", errors="replace")
+            log.debug("编译退出码 %d\n%s\n%s", result.returncode, result.stdout, result.stderr)
             if result.returncode:
                 details = (result.stdout + "\n" + result.stderr).strip()
                 raise RuntimeError(f"LaTeX 编译失败 {tex_path}\n" + "\n".join(details.splitlines()[-25:]))
@@ -171,6 +177,7 @@ def render_pdf(tex_path):
 
 def output_day(day, checkpoint_dir=CHECKPOINT_DIR, output_dir=OUTPUT_DIR):
     source = checkpoint_dir / f"{day.isoformat()}_rank.json"
+    log.debug("读取排名稿 %s", source)
     with source.open(encoding="utf-8") as file:
         issue = json.load(file)
     if isinstance(issue, list):
@@ -191,6 +198,7 @@ def output_day(day, checkpoint_dir=CHECKPOINT_DIR, output_dir=OUTPUT_DIR):
     tex_path = output_dir / f"{day.isoformat()}.tex"
     tex_path.write_text(issue_tex(day, summary, articles), encoding="utf-8", newline="\n")
     pdf_path = render_pdf(tex_path)
+    log.info("导出 %s · %d 条", pdf_path, len(articles))
     print(f"已导出 {pdf_path} 和同名 .tex")
     return tex_path, pdf_path
 
@@ -204,6 +212,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        with run_log("output"):
+            main()
     except (OSError, RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from None

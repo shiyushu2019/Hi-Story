@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 from collections import Counter
 from itertools import combinations
 
@@ -17,9 +18,13 @@ from common import (
     normalize_tag,
     parse_date_range_args,
     request_model_json,
+    run_log,
     save_checkpoint,
     short_input_hash,
 )
+
+
+log = logging.getLogger("hi_story.dedup")
 
 
 # 按 UTF-8 字节预留余量，给模型的思考和 JSON 输出留出空间。
@@ -137,11 +142,15 @@ def request_groups(client, left, right):
             input_budget=MAX_INPUT_BYTES, effort="high",
         )
         groups = sorted(sorted(group) for group in groups)
+        log.debug("%s第 %d 轮 · 重复组 %s", task, round_number, groups)
         # 前三轮可以凭两份相同结果提前结束。第四轮按每组的支持轮数决定。
         if round_number < DEDUP_ROUNDS and groups in ballots:
+            log.info("%s第 %d 轮达成一致 · %d 组", task, round_number, len(groups))
             return groups
         ballots.append(groups)
-    return majority_groups(ballots, right_ids)
+    groups = majority_groups(ballots, right_ids)
+    log.info("%s四轮表决 · 确认组 %s", task, groups)
+    return groups
 
 
 def find_groups(client, left, right=()):
@@ -149,11 +158,12 @@ def find_groups(client, left, right=()):
         return []
     try:
         return request_groups(client, left, right)
-    except (OverflowError, EOFError):
+    except (OverflowError, EOFError) as error:
         if right and len(left) < len(right):
             left, right = right, left
         if len(left) < 2 or len(left) + len(right) == 2:
             raise
+        log.warning("重复识别拆批 · 左 %d 条 · 右 %d 条 · %s", len(left), len(right), error)
         middle = len(left) // 2
         first, second = left[:middle], left[middle:]
         if right:
@@ -172,6 +182,7 @@ def synthesize(client, articles, *, english=None):
     template = ENGLISH_SYNTHESIS_PROMPT if english else SYNTHESIS_PROMPT
     tags = list(ENGLISH_TAGS) if english else TAGS
     prompt = template.format(tags=json.dumps(tags, ensure_ascii=False))
+    log.debug("综合稿 · ID %s · 提示词 %s", [article["id"] for article in articles], "英文" if english else "中文")
     try:
         return request_model_json(
             client, prompt, dedup_inputs(articles), validate_story,
@@ -179,9 +190,10 @@ def synthesize(client, articles, *, english=None):
             article_count=len(articles), input_budget=MAX_INPUT_BYTES,
             effort=ARTICLE_REASONING_EFFORT, english=english,
         )
-    except (OverflowError, EOFError):
+    except (OverflowError, EOFError) as error:
         if len(articles) == 2:
             raise
+        log.warning("综合稿拆批 · %d 条 · %s", len(articles), error)
         middle = len(articles) // 2
         reduced = []
         for batch in (articles[:middle], articles[middle:]):
@@ -248,6 +260,7 @@ def deduplicate_day(day, checkpoint_dir=CHECKPOINT_DIR):
 
     results = merge_articles(deepseek_client(), rows) if len(rows) > 1 else rows
     destination = save_checkpoint(checkpoint_dir, day, results, suffix="_dedup")
+    log.info("%s · 去重 %d → %d 条", day, len(rows), len(results))
     print(f"去重 {len(rows)} → {len(results)} 条 · {destination}")
     return destination
 
@@ -261,6 +274,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        with run_log("dedup"):
+            main()
     except (APIError, EOFError, OSError, OverflowError, RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from None

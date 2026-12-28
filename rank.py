@@ -1,5 +1,6 @@
 import argparse
 import json
+import logging
 import re
 from collections import Counter
 from statistics import median
@@ -21,8 +22,12 @@ from common import (
     parse_date_range_args,
     print_cost_estimate,
     request_model_json,
+    run_log,
     save_checkpoint,
 )
+
+
+log = logging.getLogger("hi_story.rank")
 
 
 SENTENCE_CHAR_LIMIT = 120
@@ -145,6 +150,7 @@ def request_full_news(client, prompt, articles, validate, *, task, response_toke
             )
         except OverflowError as error:
             last_error = error
+            log.warning("%s · %s 超限，尝试压缩材料", task, label)
     raise OverflowError(f"{task}：{count} 条新闻的标题仍超出单次上下文") from last_error
 
 
@@ -180,9 +186,12 @@ def rank_articles(client, articles):
             client, prompt, articles, lambda data: validate_ranks(data, ids),
             task=f"全量排名第 {round_number} 轮", response_tokens=16 + 14 * count, max_tokens=max_tokens,
         )
+        log.debug("全量排名第 %d 轮 · %s", round_number, ranks)
         if ranks in ballots:
+            log.info("全量排名第 %d 轮达成一致", round_number)
             return ranks
         ballots.append(ranks)
+    log.info("全量排名三轮结果不同，按中位数合成")
     return combine_ranks(ballots)
 
 
@@ -202,6 +211,7 @@ def sentence_input(article):
 
 def rewrite_sentence(client, article):
     prompt, material, english = sentence_input(article)
+    log.debug("简讯 ID %d · 提示词 %s", article["id"], "英文" if english else "中文")
     return request_model_json(
         client, prompt, material, lambda data: validate_sentence(data, english=english),
         label=f"简讯 ID {article['id']}",
@@ -276,13 +286,16 @@ def load_rank_progress(path, articles):
     )
     current = json_sha256((config, articles))
     if path.exists():
+        log.debug("读取排名进度 %s", path)
         with path.open(encoding="utf-8") as file:
             progress = json.load(file)
         if isinstance(progress, dict):
             saved = progress.get("input_sha256")
             if saved == current or (PROGRESS_VERSION == 2 and saved in previous_progress_hashes(articles)):
+                log.info("复用排名进度 %s", path.name)
                 progress["input_sha256"] = current
                 return progress
+        log.info("排名进度与当前输入或配置不符 · %s", path.name)
     return {"input_sha256": current, "ranks": None, "sentences": {}}
 
 
@@ -337,6 +350,7 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
             for source in sources:
                 source["content"] = originals[article_key(source)]["content"]
                 if not source["content"].strip():
+                    log.warning("ID %d 原文为空 · %s", id_, source["url"])
                     print(f"ID {id_} 原文为空 · {source['url']}")
             row["content"] = sources[0]["content"]
         elif level == 3:
@@ -346,6 +360,7 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
                     sentences[key] = rewrite_sentence(deepseek_client(), row)
                 except (EOFError, OverflowError, ValueError) as error:
                     sentences[key] = None
+                    log.warning("跳过 %s", error)
                     print(f"跳过 {error}", flush=True)
                 save_checkpoint(checkpoint_dir, day, progress, suffix=progress_suffix)
             if sentences[key] is None:
@@ -362,6 +377,7 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
         checkpoint_dir, day, {"summary": progress["summary"], "articles": results}, suffix="_rank",
     )
     progress_path.unlink(missing_ok=True)
+    log.info("%s · 要闻 %d · 摘要 %d · 简讯 %d · 跳过 %d", day, counts[1], counts[2], counts[3] - skipped, skipped)
     skipped_text = f" · 跳过 {skipped}" if skipped else ""
     print(f"要闻 {counts[1]} · 摘要 {counts[2]} · 简讯 {counts[3] - skipped}{skipped_text} → {destination}")
     return destination
@@ -376,6 +392,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     try:
-        main()
+        with run_log("rank"):
+            main()
     except (APIError, EOFError, OSError, OverflowError, RuntimeError, ValueError) as error:
         raise SystemExit(str(error)) from None

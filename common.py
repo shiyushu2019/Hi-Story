@@ -1,17 +1,67 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
+import sys
+import traceback
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from functools import cache
 from math import ceil
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import monotonic
 
 
 BEIJING_TIME = timezone(timedelta(hours=8))
 CHECKPOINT_DIR = Path(__file__).resolve().parent / "checkpoints"
+LOG_DIR = CHECKPOINT_DIR.parent / "log"
+logging.getLogger("hi_story").addHandler(logging.NullHandler())
+log = logging.getLogger("hi_story.common")
+
+
+@contextmanager
+def run_log(stage):
+    # main 只记录调度，各业务脚本分别记录自身和 common 的日志。
+    logger = logging.getLogger("hi_story_main" if stage == "main" else "hi_story")
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    path = LOG_DIR / f"{timestamp}_{stage}.log"
+    try:
+        LOG_DIR.mkdir(exist_ok=True, parents=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+    except OSError as error:
+        print(f"无法写入日志 {path} · {error}", file=sys.stderr)
+        yield
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s | %(message)s"))
+    logger.addHandler(handler)
+    started = monotonic()
+    logger.info("开始 %s", stage)
+    try:
+        yield
+    except KeyboardInterrupt:
+        logger.warning("运行中断")
+        raise
+    except SystemExit as error:
+        if error.code:
+            logger.error("退出 %s", stage)
+        raise
+    except Exception:
+        details = traceback.format_exc().rstrip()
+        api_key = os.environ.get("DEEPSEEK_API_KEY")
+        if api_key:
+            details = details.replace(api_key, "[REDACTED]")
+        logger.error("%s", details)
+        raise
+    else:
+        logger.info("完成 %s · %.1f 秒", stage, monotonic() - started)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def parse_date(value):
@@ -39,7 +89,9 @@ def parse_date_range_args(parser, argv=None):
     else:
         start, end = args.date_range
     if start > end:
+        log.warning("日期区间无效 %s 至 %s", start, end)
         parser.error("开始日期不能晚于结束日期")
+    log.info("日期区间 %s 至 %s", start, end)
     days = (start + timedelta(days=offset) for offset in range((end - start).days + 1))
     return args, days
 
@@ -51,10 +103,12 @@ def existing_short_checkpoint(directory, day):
 
 
 def load_articles(path):
+    log.debug("读取 %s", path)
     with path.open(encoding="utf-8") as file:
         rows = json.load(file)
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise ValueError(f"检查点应包含新闻对象数组 {path}")
+    log.debug("读取 %s · %d 条", path.name, len(rows))
     return rows
 
 
@@ -96,6 +150,7 @@ def save_checkpoint(directory, day, data, *, suffix=""):
             json.dump(data, file, ensure_ascii=False, indent=2)
             file.write("\n")
         temporary.replace(destination)
+        log.debug("写入 %s", destination)
     finally:
         temporary.unlink(missing_ok=True)
     return destination
@@ -129,6 +184,7 @@ def normalize_tag(tag):
         tag = ENGLISH_TAGS.get(tag.lower(), tag)
         if tag in TAGS:
             return tag
+    log.warning("标签无效，归为其他 · %r", tag[:80] if isinstance(tag, str) else type(tag).__name__)
     return "其他"
 
 
@@ -187,14 +243,16 @@ def print_cost_estimate(request_inputs, response_tokens, *, effort=None, label, 
         for period, rate in prices.items()
     ]
     price_text = " / ".join(estimates) if estimates else f"未配置 {MODEL} 单价"
-    print(f"[COST] {label} | {requests} 次请求 | 思考 {effort_label} | 预计 {price_text}", flush=True)
+    estimate = f"[COST] {label} | {requests} 次请求 | 思考 {effort_label} | 预计 {price_text}"
+    print(estimate, flush=True)
+    log.info("%s · 输入 %d tokens · 输出 %d tokens", estimate, input_tokens, output_tokens)
 
 
 def request_model_json(
     client, prompt, material, validate, *, label, response_tokens=None, article_count=1,
     input_budget=None, max_tokens=DEFAULT_MAX_OUTPUT_TOKENS, effort=None, english=False, attempts=2,
 ):
-    from openai import BadRequestError
+    from openai import APIError, BadRequestError
 
     material = model_material_text(material)
     material_bytes = len(material.encode("utf-8"))
@@ -203,13 +261,20 @@ def request_model_json(
     system_prompt = prompt
     options = {"reasoning_effort": effort} if effort else {}
     for attempt in range(attempts):
-        if len(system_prompt.encode("utf-8")) + material_bytes > input_budget:
+        input_bytes = len(system_prompt.encode("utf-8")) + material_bytes
+        if input_bytes > input_budget:
+            log.warning("%s · 输入 %d 字节，预算 %d", label, input_bytes, input_budget)
             raise OverflowError(f"{label}：输入超过单次请求预算")
         if response_tokens is not None:
             print_cost_estimate(
                 ((system_prompt, material),), response_tokens, effort=effort, label=f"{label} 重试" if attempt else label,
                 article_count=article_count, max_tokens=max_tokens,
             )
+        log.debug(
+            "%s · 第 %d/%d 次 · %s · 思考 %s · 输入 %d 字节",
+            label, attempt + 1, attempts, MODEL, effort or "关闭", input_bytes,
+        )
+        started = monotonic()
         try:
             response = client.chat.completions.create(
                 model=MODEL,
@@ -223,18 +288,32 @@ def request_model_json(
                 **options,
             )
         except BadRequestError as error:
+            log.warning("%s · HTTP %s · 请求 ID %s", label, error.status_code, error.request_id)
             detail = str(error).lower()
             if error.code == "context_length_exceeded" or any(
                 term in detail for term in ("context length", "context window", "too many tokens", "maximum context")
             ):
                 raise OverflowError(f"{label}：上下文超限") from error
             raise
+        except APIError as error:
+            log.warning("%s · %s · HTTP %s · 请求 ID %s", label, type(error).__name__,
+                        getattr(error, "status_code", None), getattr(error, "request_id", None))
+            raise
         choice = response.choices[0] if response.choices else None
+        usage = getattr(response, "usage", None)
+        log.debug(
+            "%s · %.1f 秒 · finish_reason=%s · 请求 ID %s · 输入 %s tokens · 输出 %s tokens",
+            label, monotonic() - started, choice.finish_reason if choice else None,
+            getattr(response, "_request_id", None), getattr(usage, "prompt_tokens", None),
+            getattr(usage, "completion_tokens", None),
+        )
         if choice is not None and choice.finish_reason == "length":
+            log.warning("%s · 模型输出截断，上限 %d tokens", label, max_tokens)
             raise EOFError(f"{label}：模型输出截断")
         try:
             return validate(parse_json_reply(choice.message.content if choice else None))
         except ValueError as error:
+            log.warning("%s · 第 %d/%d 次响应校验失败 · %s", label, attempt + 1, attempts, error)
             if attempt + 1 == attempts:
                 raise ValueError(f"{label}：{error}") from error
             correction = (
