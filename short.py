@@ -34,7 +34,7 @@ RESPONSE_TOKENS = 240
 
 
 def summary_input(news, title="", *, english=False):
-    # 只裁剪超长正文，保留首尾并给标题和提示词留出余量。
+    # 只裁剪超长正文，保留首尾；再给提示词、标题和消息格式留约 8 KB。
     budget = CONTEXT_BUDGET - DEFAULT_MAX_OUTPUT_TOKENS - 8192
     encoded = news.encode("utf-8")
     if len(encoded) > budget:
@@ -85,14 +85,14 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             if isinstance(row.get("input_sha256"), str)
         }
 
-    keys = []
+    results = []
     pending = []
     for index, article in enumerate(articles, start=1):
         if not isinstance(article.get("content"), str):
             raise ValueError(f"第 {index} 条缺少文本字段 content，文件 {checkpoint}")
         key = short_input_hash(article)
-        keys.append(key)
         cached = saved.get(key)
+        results.append(cached)
         if cached is None or "summary_error" in cached:
             pending.append((index, key, article))
         elif "source_sha256" not in cached:
@@ -138,11 +138,9 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
                 original_title=original_title, summary=summary, tag=tag,
                 input_sha256=key, source_sha256=json_sha256(article),
             )
-            saved[key] = result
-            results = [saved[key] for key in keys if key in saved]
-            save_checkpoint(checkpoint_dir, day, results, suffix="_short")
+            results[index - 1] = result
+            save_checkpoint(checkpoint_dir, day, [row for row in results if row is not None], suffix="_short")
 
-    results = [saved[key] for key in keys]
     if not pending:
         save_checkpoint(checkpoint_dir, day, results, suffix="_short")
     failed = sum("summary_error" in result for result in results)

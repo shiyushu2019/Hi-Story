@@ -1,2 +1,2 @@
-openai
-tqdm
+openai==3.76.1
+tqdm==4.70.2

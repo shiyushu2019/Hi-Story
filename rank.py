@@ -27,6 +27,8 @@ from common import (
 SENTENCE_CHAR_LIMIT = 120
 ENGLISH_SENTENCE_WORD_LIMIT = 35
 RANKING_ROUNDS = 3
+# 排名进度的指纹格式变化时加一，使旧进度文件失效。
+PROGRESS_VERSION = 2
 SENTENCE_END = re.compile(r"""[。！？!?]|\.(?=\s|["'”’」』）)\]]|$)""")
 ABBREVIATION = re.compile(
     r"\b(?:(?:[A-Za-z]\.){2,}|(?:Mr|Mrs|Ms|Dr|Prof|St|Jr|Sr|Gov|Sen|Rep|Gen|Lt|Col|Sgt|Capt|Maj|Mt|No)\.)"
@@ -172,6 +174,7 @@ def rank_articles(client, articles):
         quotas.append(f"1 级 {first} 条，2、3 级各 {half} 和 {half + extra} 条，顺序任选")
     prompt = f"{RANK_PROMPT}\n共 {count} 条。请选择以下一组数量：{'；'.join(quotas)}。"
     ids = {row["id"] for row in articles}
+    # 排名输出每条约 20 个 token，另预留 JSON 结构开销。
     max_tokens = min(384_000, max(DEFAULT_MAX_OUTPUT_TOKENS, 16_384 + 20 * count))
     ballots = []
     for round_number in range(1, RANKING_ROUNDS + 1):
@@ -245,29 +248,37 @@ def match_originals(path, articles):
     return originals
 
 
-def load_rank_progress(path, articles):
-    def fingerprint(sentence_prompt):
+def previous_progress_hashes(articles):
+    language_rule = ()
+    if any(
+        article["source_id"] in ENGLISH_SOURCE_IDS
+        and not all_english_sources(article.get("sources") or [article])
+        for article in articles
+    ):
+        language_rule = ("按整组来源选择改写语言",)
+    # 旧版通过 80 字上限校验的简讯也符合现在的上限。
+    old_prompt = SENTENCE_PROMPT.replace(f"{SENTENCE_CHAR_LIMIT} 个字符", "80 个字符")
+    for prompt in (SENTENCE_PROMPT, old_prompt):
         config = (
-            MODEL, THINKING_ENABLED, REASONING_EFFORT, RANK_PROMPT, sentence_prompt,
+            MODEL, THINKING_ENABLED, REASONING_EFFORT, RANK_PROMPT, prompt,
             ENGLISH_SENTENCE_PROMPT, sorted(ENGLISH_SOURCE_IDS), DAILY_SUMMARY_PROMPT, RANKING_ROUNDS,
         )
-        if any(
-            article["source_id"] in ENGLISH_SOURCE_IDS
-            and not all_english_sources(article.get("sources") or [article])
-            for article in articles
-        ):
-            config += ("按整组来源选择改写语言",)
-        return json_sha256((config, articles))
+        yield json_sha256((config + language_rule, articles))
 
-    current = fingerprint(SENTENCE_PROMPT)
+
+def load_rank_progress(path, articles):
+    config = (
+        PROGRESS_VERSION, MODEL, THINKING_ENABLED, REASONING_EFFORT, RANKING_ROUNDS,
+        RANK_PROMPT, SENTENCE_PROMPT, ENGLISH_SENTENCE_PROMPT, sorted(ENGLISH_SOURCE_IDS),
+        DAILY_SUMMARY_PROMPT,
+    )
+    current = json_sha256((config, articles))
     if path.exists():
         with path.open(encoding="utf-8") as file:
             progress = json.load(file)
         if isinstance(progress, dict):
             saved = progress.get("input_sha256")
-            # 80 字符版本的已通过稿件也符合放宽后的上限。
-            old_prompt = SENTENCE_PROMPT.replace(f"{SENTENCE_CHAR_LIMIT} 个字符", "80 个字符")
-            if saved == current or saved == fingerprint(old_prompt):
+            if saved == current or (PROGRESS_VERSION == 2 and saved in previous_progress_hashes(articles)):
                 progress["input_sha256"] = current
                 return progress
     return {"input_sha256": current, "ranks": None, "sentences": {}}
@@ -279,7 +290,6 @@ def rank_day(day, checkpoint_dir=CHECKPOINT_DIR):
     rows = load_articles(checkpoint_dir / f"{day.isoformat()}_dedup.json")
     articles = [{**row, "id": id_} for id_, row in enumerate(rows, start=1)]
     originals = match_originals(checkpoint_dir / f"{day.isoformat()}.json", articles)
-
     if not articles:
         destination = save_checkpoint(checkpoint_dir, day, {"summary": "", "articles": []}, suffix="_rank")
         progress_path.unlink(missing_ok=True)

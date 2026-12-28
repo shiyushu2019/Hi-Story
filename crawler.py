@@ -157,10 +157,8 @@ class Special:
     UN_STORY = re.compile(r"""<a\b[^>]*\bhref=["']((?:https://news\.un\.org)?/en/story/\d{4}/\d{2}/\d+)["']""")
     UN_DATE = re.compile(r'<time datetime="([^"]+)" class="datetime">')
     UN_NEXT = re.compile(r'<a href="(\?page=\d+)"[^>]*\brel="next"')
-    MONTHS = (
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December",
-    )
+    # 卫报归档路径中的英文月份缩写；不用 calendar.month_abbr 以免受系统 locale 影响。
+    MONTH_ABBR = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 
     @staticmethod
     def chinanews_links(opener, entry_url, day):
@@ -329,7 +327,7 @@ class Special:
         environment = urljoin(entry_url, "/environment/")
         for section in (entry_url, environment):
             for archive_day in (day - timedelta(days=1), day):
-                month = Special.MONTHS[archive_day.month - 1][:3].lower()
+                month = Special.MONTH_ABBR[archive_day.month - 1]
                 archive_url = urljoin(section, f"{archive_day:%Y}/{month}/{archive_day:%d}/all")
                 page = fetch_text(opener, archive_url)
                 rows = list(Special.GUARDIAN_ROWS.finditer(page))

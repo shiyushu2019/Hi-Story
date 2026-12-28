@@ -145,7 +145,7 @@ ARTICLE_REASONING_EFFORT = (REASONING_EFFORT or "high") if THINKING_ENABLED else
 # DeepSeek 官方单价，人民币元／百万 tokens。
 # https://api-docs.deepseek.com/zh-cn/quick_start/pricing
 DEEPSEEK_PRICES = {
-    "deepseek-flash": {
+    "deepseek-v4-flash": {
         "空闲": {"cache_hit": 0.02, "cache_miss": 1.0, "output": 4.0},
         "高峰": {"cache_hit": 0.04, "cache_miss": 2.0, "output": 8.0},
     },
@@ -178,8 +178,7 @@ def print_cost_estimate(request_texts, response_tokens, *, effort=None, label=""
         output_tokens = min(output_tokens, max_tokens * requests)
         thinking_tokens = max(0, output_tokens - response_tokens)
 
-    pricing_model = "deepseek-flash" if MODEL == "deepseek-v4-flash" else MODEL
-    prices = DEEPSEEK_PRICES.get(pricing_model, {})
+    prices = DEEPSEEK_PRICES.get(MODEL, {})
     estimates = [
         f"{period} ¥{(input_tokens * rate['cache_miss'] + output_tokens * rate['output']) / 1_000_000:.4f}"
         for period, rate in prices.items()
@@ -299,78 +298,74 @@ def short_input_hash(article):
 NEWS_PROXY_URL = "http://127.0.0.1:1234"
 
 # entry_url 是每日扫描的入口，topics 表示来源的主要报道领域。
-NEWS_SOURCES = json.loads(
-    """
-[
-  {
-    "id": "chinanews",
-    "enable": true,
-    "name": "中国新闻网",
-    "url": "https://www.chinanews.com.cn/",
-    "entry_url": "https://www.chinanews.com.cn/scroll-news/news1.html",
-    "entry_type": "html",
-    "language": "zh-Hans",
-    "use_proxy": false,
-    "topics": ["国际", "时政", "财经", "健康"]
-  },
-  {
-    "id": "un_news_en",
-    "enable": true,
-    "name": "联合国新闻英文版",
-    "url": "https://news.un.org/en/",
-    "entry_url": "https://news.un.org/en/news",
-    "entry_type": "html",
-    "language": "en",
-    "use_proxy": false,
-    "topics": ["国际", "社会", "健康", "环境"]
-  },
-  {
-    "id": "cnn",
-    "enable": true,
-    "name": "CNN 世界新闻与气候频道",
-    "url": "https://www.cnn.com/world",
-    "entry_url": "https://www.cnn.com/sitemap/article/",
-    "entry_type": "sitemap",
-    "language": "en",
-    "use_proxy": true,
-    "topics": ["国际", "环境"]
-  },
-  {
-    "id": "guardian",
-    "enable": true,
-    "name": "卫报世界新闻与环境频道",
-    "url": "https://www.theguardian.com/",
-    "entry_url": "https://www.theguardian.com/world/",
-    "entry_type": "html",
-    "language": "en",
-    "use_proxy": true,
-    "topics": ["国际", "环境", "社会"]
-  },
-  {
-    "id": "who_don",
-    "enable": true,
-    "name": "世界卫生组织疫情通报",
-    "url": "https://www.who.int/emergencies/disease-outbreak-news",
-    "entry_url": "https://www.who.int/api/emergencies/diseaseoutbreaknews",
-    "entry_type": "api",
-    "language": "en",
-    "use_proxy": false,
-    "topics": ["健康", "国际"]
-  },
-  {
-    "id": "gdacs",
-    "enable": true,
-    "name": "全球灾害警报与协调系统（GDACS）",
-    "url": "https://www.gdacs.org/",
-    "entry_url": "https://www.gdacs.org/xml/rss.xml",
-    "entry_type": "rss",
-    "language": "en",
-    "use_proxy": false,
-    "topics": ["环境", "国际"]
-  }
+NEWS_SOURCES = [
+    {
+        "id": "chinanews",
+        "enable": True,
+        "name": "中国新闻网",
+        "url": "https://www.chinanews.com.cn/",
+        "entry_url": "https://www.chinanews.com.cn/scroll-news/news1.html",
+        "entry_type": "html",
+        "language": "zh-Hans",
+        "use_proxy": False,
+        "topics": ["国际", "时政", "财经", "健康"],
+    },
+    {
+        "id": "un_news_en",
+        "enable": True,
+        "name": "联合国新闻英文版",
+        "url": "https://news.un.org/en/",
+        "entry_url": "https://news.un.org/en/news",
+        "entry_type": "html",
+        "language": "en",
+        "use_proxy": False,
+        "topics": ["国际", "社会", "健康", "环境"],
+    },
+    {
+        "id": "cnn",
+        "enable": True,
+        "name": "CNN 世界新闻与气候频道",
+        "url": "https://www.cnn.com/world",
+        "entry_url": "https://www.cnn.com/sitemap/article/",
+        "entry_type": "sitemap",
+        "language": "en",
+        "use_proxy": True,
+        "topics": ["国际", "环境"],
+    },
+    {
+        "id": "guardian",
+        "enable": True,
+        "name": "卫报世界新闻与环境频道",
+        "url": "https://www.theguardian.com/",
+        "entry_url": "https://www.theguardian.com/world/",
+        "entry_type": "html",
+        "language": "en",
+        "use_proxy": True,
+        "topics": ["国际", "环境", "社会"],
+    },
+    {
+        "id": "who_don",
+        "enable": True,
+        "name": "世界卫生组织疫情通报",
+        "url": "https://www.who.int/emergencies/disease-outbreak-news",
+        "entry_url": "https://www.who.int/api/emergencies/diseaseoutbreaknews",
+        "entry_type": "api",
+        "language": "en",
+        "use_proxy": False,
+        "topics": ["健康", "国际"],
+    },
+    {
+        "id": "gdacs",
+        "enable": True,
+        "name": "全球灾害警报与协调系统（GDACS）",
+        "url": "https://www.gdacs.org/",
+        "entry_url": "https://www.gdacs.org/xml/rss.xml",
+        "entry_type": "rss",
+        "language": "en",
+        "use_proxy": False,
+        "topics": ["环境", "国际"],
+    },
 ]
-"""
-)
 
 ENGLISH_SOURCE_IDS = {source["id"] for source in NEWS_SOURCES if source.get("language") == "en"}
 
