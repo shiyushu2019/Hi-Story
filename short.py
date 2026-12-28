@@ -8,10 +8,12 @@ from tqdm import tqdm
 from common import (
     ARTICLE_REASONING_EFFORT,
     ARTICLE_TEMPLATE,
+    BRIEF_PROMPT,
     CHECKPOINT_DIR,
     CONTEXT_BUDGET,
     DEFAULT_MAX_OUTPUT_TOKENS,
     ENGLISH_ARTICLE_TEMPLATE,
+    ENGLISH_BRIEF_PROMPT,
     ENGLISH_PROMPT_TEMPLATE,
     ENGLISH_SOURCE_IDS,
     ENGLISH_TAGS,
@@ -34,8 +36,8 @@ from common import (
 log = logging.getLogger("hi_story.short")
 
 
-# 每篇约 300 个中文字或 150 个英文词的摘要及其他 JSON 字段。
-RESPONSE_TOKENS = 240
+# 完整摘要、一句话和其他 JSON 字段。
+RESPONSE_TOKENS = 320
 
 
 def summary_input(news, title="", *, english=False):
@@ -51,7 +53,8 @@ def summary_input(news, title="", *, english=False):
     template = ENGLISH_PROMPT_TEMPLATE if english else PROMPT_TEMPLATE
     article_template = ENGLISH_ARTICLE_TEMPLATE if english else ARTICLE_TEMPLATE
     tags = list(ENGLISH_TAGS) if english else TAGS
-    prompt = template.format(tags=json.dumps(tags, ensure_ascii=False))
+    brief_rule = ENGLISH_BRIEF_PROMPT if english else BRIEF_PROMPT
+    prompt = template.format(tags=json.dumps(tags, ensure_ascii=False)) + "\n" + brief_rule
     material = article_template.format(title=json.dumps(title, ensure_ascii=False), news=news)
     return prompt, material
 
@@ -64,7 +67,7 @@ def validate_summary(data):
 
 
 def short(content, title="", *, english=False):
-    """返回 (摘要, 标签, 可选的新标题)。"""
+    """返回摘要、一句话、标签和可选的新标题。"""
     prompt, material = summary_input(content, title or "", english=english)
     data = request_model_json(
         deepseek_client(), prompt, material, validate_summary,
@@ -75,7 +78,9 @@ def short(content, title="", *, english=False):
         new_title = " ".join(new_title.split()) or None
     else:
         new_title = None
-    return data["summary"].strip(), normalize_tag(data.get("tag")), new_title
+    brief = data.get("brief")
+    brief = (brief.strip() or None) if isinstance(brief, str) else None
+    return data["summary"].strip(), brief, normalize_tag(data.get("tag")), new_title
 
 
 def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
@@ -129,7 +134,7 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             content = result.pop("content")
             result.pop("summary_error", None)
             original_title = article.get("title")
-            summary, tag, new_title = None, None, None
+            summary, brief, tag, new_title = None, None, None, None
             if content.strip():
                 try:
                     english = article.get("source_id") in ENGLISH_SOURCE_IDS
@@ -137,7 +142,7 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
                         "%s · 第 %d 条 · %s · 提示词 %s",
                         day, index, article.get("url"), "英文" if english else "中文",
                     )
-                    summary, tag, new_title = short(content, original_title or "", english=english)
+                    summary, brief, tag, new_title = short(content, original_title or "", english=english)
                 except (APIError, EOFError, OverflowError, ValueError) as error:
                     if getattr(error, "status_code", None) in {401, 402, 403, 404, 429}:
                         raise RuntimeError(f"摘要请求中止：{error}") from error
@@ -149,7 +154,7 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
             if new_title:
                 result["title"] = new_title
             result.update(
-                original_title=original_title, summary=summary, tag=tag,
+                original_title=original_title, summary=summary, brief=brief, tag=tag,
                 input_sha256=key, source_sha256=json_sha256(article),
             )
             results[index - 1] = result
