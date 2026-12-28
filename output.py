@@ -24,11 +24,15 @@ TEX_ESCAPES = str.maketrans({
 PREAMBLE = r"""
 \documentclass[11pt,a4paper]{article}
 \usepackage[margin=24mm,headheight=15pt]{geometry}
-\usepackage{xeCJK}
+\usepackage[fallback]{xeCJK}
 \usepackage{xcolor,fancyhdr,needspace}
 \usepackage[unicode]{hyperref}
 \usepackage{bookmark}
 \setCJKmainfont[BoldFont=FandolSong-Bold.otf]{FandolSong-Regular.otf}
+\IfFontExistsTF{HaranoAjiMincho-Regular.otf}{%
+  \setCJKfallbackfamilyfont{\CJKrmdefault}{HaranoAjiMincho-Regular.otf}%
+}{}
+\xeCJKDeclareCharClass{CJK}{"2162,"2265}
 \definecolor{accent}{HTML}{17475B}
 \definecolor{muted}{HTML}{4E5F68}
 \hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent,pdflang={zh-CN},bookmarksnumbered=true}
