@@ -20,11 +20,12 @@ OUTPUT_DIR = Path(__file__).resolve().parent / "outputs"
 TEX_ESCAPES = str.maketrans({
     "\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "$": r"\$", "&": r"\&",
     "#": r"\#", "%": r"\%", "_": r"\_", "^": r"\textasciicircum{}", "~": r"\textasciitilde{}",
+    "–": r"\textendash{}",
 })
 PREAMBLE = r"""
 \documentclass[11pt,a4paper]{article}
 \usepackage[margin=24mm,headheight=15pt]{geometry}
-\usepackage[fallback]{xeCJK}
+\usepackage[fallback,CJKspace]{xeCJK}
 \usepackage{xcolor,fancyhdr,needspace}
 \usepackage[unicode]{hyperref}
 \usepackage{bookmark}
@@ -52,7 +53,9 @@ PREAMBLE = r"""
 
 def tex_text(text):
     text = re.sub(r"(?<=[A-Za-z])’(?=[A-Za-z])", "'", text)
-    return " ".join(text.split()).translate(TEX_ESCAPES)
+    text = re.sub(r"(?<=[A-Za-z ])[\u200b\u200c\u2060]+(?=[A-Za-z ])", "", text)
+    text = " ".join(text.split()).translate(TEX_ESCAPES)
+    return re.sub(r'(?<!\w)"(\S[^"]*?)"(?!\w)', r'\\textquotedblleft{}\1\\textquotedblright{}', text)
 
 
 def tex_paragraphs(text):
