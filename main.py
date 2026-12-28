@@ -1,0 +1,26 @@
+import argparse
+import runpy
+import sys
+
+from common import parse_date_range_args
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="依次采集、摘要、去重、排名并生成新闻简报")
+    args, days = parse_date_range_args(parser, argv)
+    start = next(days)
+    end = args.date_range[1] if args.date_range else start
+    stage_args = ["--date-range", start.isoformat(), end.isoformat()]
+
+    original_argv = sys.argv
+    try:
+        for module in ("crawler", "short", "dedup", "rank", "output"):
+            print(f"\n[{module}.py]", flush=True)
+            sys.argv = [original_argv[0], *stage_args]
+            runpy.run_module(module, run_name="__main__", alter_sys=True)
+    finally:
+        sys.argv = original_argv
+
+
+if __name__ == "__main__":
+    main()
