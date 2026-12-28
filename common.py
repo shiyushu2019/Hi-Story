@@ -174,7 +174,7 @@ def print_cost_estimate(request_messages, response_tokens, *, effort=None, label
 
 def request_news_json(
     client, prompt, articles, validate, *, label, response_tokens, input_budget, max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
-    effort=None, english=False,
+    effort=None, english=False, attempts=2,
 ):
     from openai import BadRequestError
 
@@ -183,7 +183,7 @@ def request_news_json(
         {"role": "user", "content": json.dumps(articles, ensure_ascii=False, separators=(",", ":"))},
     ]
     options = {"reasoning_effort": effort} if effort else {}
-    for attempt in range(2):
+    for attempt in range(attempts):
         input_bytes = sum(len(message["content"].encode("utf-8")) for message in messages)
         if input_bytes > input_budget:
             raise OverflowError(f"{label}输入超过单次请求预算")
@@ -212,12 +212,12 @@ def request_news_json(
         try:
             return validate(parse_json_reply(response))
         except ValueError as error:
-            if attempt == 1:
+            if attempt + 1 == attempts:
                 raise ValueError(f"{label}的模型响应校验失败（{error}）") from error
             if english:
-                messages[0]["content"] += "\nReturn a single valid JSON object with the requested fields."
+                messages[0]["content"] = prompt + "\nCheck all requested constraints, then return the requested JSON."
             else:
-                messages[0]["content"] += f"\n上次响应校验失败：{error}。请按要求返回完整的 JSON。"
+                messages[0]["content"] = f"{prompt}\n上次响应校验失败：{error}。请按要求返回完整的 JSON。"
 
 
 # 摘要规则与新闻材料分别用于 system 和 user 消息。
@@ -345,3 +345,7 @@ NEWS_SOURCES = json.loads(
 )
 
 ENGLISH_SOURCE_IDS = {source["id"] for source in NEWS_SOURCES if source.get("language") == "en"}
+
+
+def all_english_sources(articles):
+    return all(article.get("source_id") in ENGLISH_SOURCE_IDS for article in articles)
