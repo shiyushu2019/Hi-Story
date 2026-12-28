@@ -5,16 +5,17 @@ from collections import Counter
 from openai import APIError
 
 from common import (
+    ARTICLE_REASONING_EFFORT,
     CHECKPOINT_DIR,
     ENGLISH_TAGS,
-    REASONING_EFFORT,
     TAGS,
-    THINKING_ENABLED,
     all_english_sources,
     deepseek_client,
     existing_short_checkpoint,
+    load_articles,
+    normalize_tag,
     parse_date_range_args,
-    request_news_json,
+    request_model_json,
     save_checkpoint,
     short_input_hash,
 )
@@ -71,16 +72,12 @@ def validate_story(data):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"综合稿缺少 {field}")
         story[field] = value.strip()
-    tag = data.get("tag")
-    if isinstance(tag, str):
-        tag = tag.strip()
-        tag = ENGLISH_TAGS.get(tag.lower(), tag)
-    story["tag"] = tag if tag in TAGS else "其他"
+    story["tag"] = normalize_tag(data.get("tag"))
     return story
 
 
-def request_dedup_json(client, prompt, articles, validate, *, label, response_tokens, effort, english=False):
-    items = [
+def dedup_inputs(articles):
+    return [
         {
             "id": article["id"],
             "title": article["title"][:500],
@@ -90,10 +87,6 @@ def request_dedup_json(client, prompt, articles, validate, *, label, response_to
         }
         for article in articles
     ]
-    return request_news_json(
-        client, prompt, items, validate, label=label, response_tokens=response_tokens,
-        input_budget=MAX_INPUT_BYTES, effort=effort, english=english,
-    )
 
 
 def request_groups(client, left, right):
@@ -103,11 +96,11 @@ def request_groups(client, left, right):
     prompt = DEDUP_PROMPT
     if right_ids:
         prompt += f"\n只返回同时包含左右两批 ID 的重复组。右批 ID 为 {sorted(right_ids)}。"
-    return request_dedup_json(
-        client, prompt, articles, lambda data: validate_groups(data, ids, right_ids),
+    return request_model_json(
+        client, prompt, dedup_inputs(articles), lambda data: validate_groups(data, ids, right_ids),
         label=f"{'跨批' if right_ids else ''}重复识别（{len(articles)} 条）",
-        response_tokens=20 + 4 * len(articles),
-        effort="high",
+        response_tokens=20 + 4 * len(articles), article_count=len(articles),
+        input_budget=MAX_INPUT_BYTES, effort="high",
     )
 
 
@@ -140,10 +133,11 @@ def synthesize(client, articles, *, english=None):
     tags = list(ENGLISH_TAGS) if english else TAGS
     prompt = template.format(tags=json.dumps(tags, ensure_ascii=False))
     try:
-        return request_dedup_json(
-            client, prompt, articles, validate_story,
+        return request_model_json(
+            client, prompt, dedup_inputs(articles), validate_story,
             label=f"综合稿（{len(articles)} 条来源）", response_tokens=260,
-            effort=(REASONING_EFFORT or "high") if THINKING_ENABLED else None, english=english,
+            article_count=len(articles), input_budget=MAX_INPUT_BYTES,
+            effort=ARTICLE_REASONING_EFFORT, english=english,
         )
     except (OverflowError, EOFError):
         if len(articles) == 2:
@@ -167,35 +161,34 @@ def merge_articles(client, rows):
             clusters.remove(cluster)
         clusters.append(members)
 
-    merged_by_id = {}
-    replaced = set()
+    # 字典保留原顺序。在该组第一条的位置写入综合稿，其余条目删除。
+    results = dict(enumerate(rows, start=1))
     for members in sorted(clusters, key=min):
         group_articles = [articles[id_ - 1] for id_ in sorted(members)]
         representative_id = group_articles[0]["id"]
-        merged = rows[representative_id - 1].copy()
-        merged.pop("input_sha256", None)
-        merged.pop("original_title", None)
+        merged = {
+            field: value for field, value in results[representative_id].items()
+            if field not in {"input_sha256", "original_title", "source_sha256"}
+        }
         merged.update(synthesize(client, group_articles))
         merged["sources"] = [
             {
-                **{field: row.get(field) for field in ("id", "source_id", "source", "url", "published_at")},
+                **{field: row.get(field) for field in ("source_id", "source", "url", "published_at", "source_sha256")},
                 "title": row.get("original_title") or row["title"],
             }
             for row in group_articles
         ]
-        merged_by_id[representative_id] = merged
-        replaced.update(members - {representative_id})
-    return [merged_by_id.get(id_, row) for id_, row in enumerate(rows, start=1) if id_ not in replaced]
+        results[representative_id] = merged
+        for id_ in members - {representative_id}:
+            del results[id_]
+    return list(results.values())
 
 
 def deduplicate_day(day, checkpoint_dir=CHECKPOINT_DIR):
     source = existing_short_checkpoint(checkpoint_dir, day)
-    with source.open(encoding="utf-8") as file:
-        rows = json.load(file)
-    if not isinstance(rows, list):
-        raise ValueError(f"摘要文件应包含新闻数组 {source}")
+    rows = load_articles(source)
     for index, row in enumerate(rows, start=1):
-        if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+        if not isinstance(row.get("title"), str):
             raise ValueError(f"第 {index} 条摘要缺少标题 {source}")
         if "summary_error" in row:
             raise ValueError(f"第 {index} 条摘要处理失败，请先续跑 short.py")
@@ -204,10 +197,7 @@ def deduplicate_day(day, checkpoint_dir=CHECKPOINT_DIR):
 
     raw = checkpoint_dir / f"{day.isoformat()}.json"
     if raw.exists():
-        with raw.open(encoding="utf-8") as file:
-            original = json.load(file)
-        if not isinstance(original, list) or any(not isinstance(row, dict) for row in original):
-            raise ValueError(f"采集文件格式错误 {raw}")
+        original = load_articles(raw)
         if Counter(row.get("input_sha256") for row in rows) != Counter(
             short_input_hash(row) for row in original
         ):

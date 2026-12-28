@@ -5,22 +5,25 @@ from openai import APIError
 from tqdm import tqdm
 
 from common import (
+    ARTICLE_REASONING_EFFORT,
     ARTICLE_TEMPLATE,
     CHECKPOINT_DIR,
+    CONTEXT_BUDGET,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     ENGLISH_ARTICLE_TEMPLATE,
     ENGLISH_PROMPT_TEMPLATE,
     ENGLISH_SOURCE_IDS,
     ENGLISH_TAGS,
-    MODEL,
     PROMPT_TEMPLATE,
-    REASONING_EFFORT,
     TAGS,
-    THINKING_ENABLED,
     deepseek_client,
     existing_short_checkpoint,
+    json_sha256,
+    load_articles,
+    normalize_tag,
     parse_date_range_args,
-    parse_json_reply,
     print_cost_estimate,
+    request_model_json,
     save_checkpoint,
     short_input_hash,
 )
@@ -30,18 +33,24 @@ from common import (
 RESPONSE_TOKENS = 240
 
 
-def _build_messages(news, title="", *, english=False):
+def summary_input(news, title="", *, english=False):
+    # 只裁剪超长正文，保留首尾并给标题和提示词留出余量。
+    budget = CONTEXT_BUDGET - DEFAULT_MAX_OUTPUT_TOKENS - 8192
+    encoded = news.encode("utf-8")
+    if len(encoded) > budget:
+        tail = budget // 4
+        beginning = encoded[:budget - tail].decode("utf-8", errors="ignore")
+        ending = encoded[-tail:].decode("utf-8", errors="ignore")
+        news = f"{beginning}\n[…]\n{ending}"
     template = ENGLISH_PROMPT_TEMPLATE if english else PROMPT_TEMPLATE
     article_template = ENGLISH_ARTICLE_TEMPLATE if english else ARTICLE_TEMPLATE
     tags = list(ENGLISH_TAGS) if english else TAGS
-    return [
-        {"role": "system", "content": template.format(tags=json.dumps(tags, ensure_ascii=False))},
-        {"role": "user", "content": article_template.format(title=json.dumps(title, ensure_ascii=False), news=news)},
-    ]
+    prompt = template.format(tags=json.dumps(tags, ensure_ascii=False))
+    material = article_template.format(title=json.dumps(title, ensure_ascii=False), news=news)
+    return prompt, material
 
 
-def parse_model_response(response):
-    data = parse_json_reply(response)
+def validate_summary(data):
     summary = data.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         raise ValueError("模型返回空摘要")
@@ -50,86 +59,58 @@ def parse_model_response(response):
 
 def short(content, title="", *, english=False):
     """返回 (摘要, 标签, 可选的新标题)。"""
-    options = {}
-    if THINKING_ENABLED and REASONING_EFFORT is not None:
-        options["reasoning_effort"] = REASONING_EFFORT
-    thinking_mode = "enabled" if THINKING_ENABLED else "disabled"
-    messages = _build_messages(content, title or "", english=english)
-    client = deepseek_client()
-    for attempt in range(2):
-        resp = client.chat.completions.create(
-            model=MODEL,
-            messages=messages,
-            response_format={"type": "json_object"},
-            extra_body={"thinking": {"type": thinking_mode}},
-            **options,
-        )
-        try:
-            data = parse_model_response(resp)
-            break
-        except ValueError:
-            if attempt == 1:
-                raise
-            if english:
-                messages[0]["content"] += "\nReturn a single valid JSON object with the requested fields."
-            else:
-                messages[0]["content"] += "\n回复必须是一个完整的 JSON 对象，JSON 前后不要加任何文字。"
-
-    summary = data["summary"].strip()
-    tag = data.get("tag")
-    tag = tag.strip() if isinstance(tag, str) else None
-    if english and tag:
-        tag = ENGLISH_TAGS.get(tag.lower(), tag)
-    if tag not in TAGS:
-        tag = "其他"
+    prompt, material = summary_input(content, title or "", english=english)
+    data = request_model_json(
+        deepseek_client(), prompt, material, validate_summary,
+        label="摘要", effort=ARTICLE_REASONING_EFFORT, english=english,
+    )
     new_title = data.get("new_title")
     if isinstance(title, str) and title.strip() and isinstance(new_title, str):
         new_title = " ".join(new_title.split()) or None
     else:
         new_title = None
-    return summary, tag, new_title
+    return data["summary"].strip(), normalize_tag(data.get("tag")), new_title
 
 
 def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
     checkpoint = checkpoint_dir / f"{day.isoformat()}.json"
-    with checkpoint.open(encoding="utf-8") as file:
-        articles = json.load(file)
-    if not isinstance(articles, list):
-        raise ValueError(f"采集文件应包含新闻数组 {checkpoint}")
-    tasks = []
-    for index, article in enumerate(articles, start=1):
-        if not isinstance(article, dict) or not isinstance(article.get("content"), str):
-            raise ValueError(f"第 {index} 条缺少文本字段 content，文件 {checkpoint}")
-        tasks.append((index, short_input_hash(article), article))
-
+    articles = load_articles(checkpoint)
     destination = checkpoint_dir / f"{day.isoformat()}_short.json"
     previous = existing_short_checkpoint(checkpoint_dir, day)
     saved = {}
     if previous.exists():
-        with previous.open(encoding="utf-8") as file:
-            rows = json.load(file)
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise ValueError(f"摘要文件应包含新闻数组 {previous}")
-        saved = {row["input_sha256"]: row for row in rows if isinstance(row.get("input_sha256"), str)}
+        saved = {
+            row["input_sha256"]: row
+            for row in load_articles(previous)
+            if isinstance(row.get("input_sha256"), str)
+        }
 
-    pending = [
-        (index, key, article)
-        for index, key, article in tasks
-        if key not in saved or "summary_error" in saved[key]
-    ]
+    keys = []
+    pending = []
+    for index, article in enumerate(articles, start=1):
+        if not isinstance(article.get("content"), str):
+            raise ValueError(f"第 {index} 条缺少文本字段 content，文件 {checkpoint}")
+        key = short_input_hash(article)
+        keys.append(key)
+        cached = saved.get(key)
+        if cached is None or "summary_error" in cached:
+            pending.append((index, key, article))
+        elif "source_sha256" not in cached:
+            cached["source_sha256"] = json_sha256(article)
     reused = len(articles) - len(pending)
     if reused:
         print(f"已复用 {reused} 条落盘结果，剩余 {len(pending)} 条")
     billable = [article for _, _, article in pending if article["content"].strip()]
     print_cost_estimate(
         (
-            _build_messages(
+            summary_input(
                 article["content"], article.get("title") or "", english=article.get("source_id") in ENGLISH_SOURCE_IDS
             )
             for article in billable
         ),
         len(billable) * RESPONSE_TOKENS,
-        effort=(REASONING_EFFORT or "high") if THINKING_ENABLED else None,
+        effort=ARTICLE_REASONING_EFFORT,
+        max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
     )
     if estimate_only:
         return None
@@ -146,19 +127,22 @@ def summarize_day(day, checkpoint_dir=CHECKPOINT_DIR, *, estimate_only=False):
                     summary, tag, new_title = short(
                         content, original_title or "", english=article.get("source_id") in ENGLISH_SOURCE_IDS
                     )
-                except (APIError, ValueError) as error:
+                except (APIError, EOFError, OverflowError, ValueError) as error:
                     if getattr(error, "status_code", None) in {401, 402, 403, 404, 429}:
                         raise RuntimeError(f"摘要请求中止（{error}）") from error
                     result["summary_error"] = str(error)
                     tqdm.write(f"第 {index} 条摘要生成失败 {article.get('url', '')}（{error}）", file=progress.fp)
             if new_title:
                 result["title"] = new_title
-            result.update(original_title=original_title, summary=summary, tag=tag, input_sha256=key)
+            result.update(
+                original_title=original_title, summary=summary, tag=tag,
+                input_sha256=key, source_sha256=json_sha256(article),
+            )
             saved[key] = result
-            results = [saved[key] for _, key, _ in tasks if key in saved]
+            results = [saved[key] for key in keys if key in saved]
             save_checkpoint(checkpoint_dir, day, results, suffix="_short")
 
-    results = [saved[key] for _, key, _ in tasks]
+    results = [saved[key] for key in keys]
     if not pending:
         save_checkpoint(checkpoint_dir, day, results, suffix="_short")
     failed = sum("summary_error" in result for result in results)

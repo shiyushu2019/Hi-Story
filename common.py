@@ -50,6 +50,18 @@ def existing_short_checkpoint(directory, day):
     return legacy if not path.exists() and legacy.exists() else path
 
 
+def load_articles(path):
+    with path.open(encoding="utf-8") as file:
+        rows = json.load(file)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError(f"检查点应包含新闻对象数组 {path}")
+    return rows
+
+
+def json_sha256(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 @cache
 def deepseek_client():
     from openai import OpenAI
@@ -60,14 +72,13 @@ def deepseek_client():
     return OpenAI(api_key=api_key, base_url="https://api.deepseek.com")
 
 
-def parse_json_reply(response):
-    content = response.choices[0].message.content if response.choices else None
+def parse_json_reply(content):
     if not isinstance(content, str) or not content.strip():
         raise ValueError("模型返回空响应")
-    text = content.lstrip("\ufeff \t\r\n")
-    text = re.sub(r"\A```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = content.lstrip("\ufeff \t\r\n").rstrip()
+    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.IGNORECASE | re.DOTALL)
     try:
-        data, _ = json.JSONDecoder().raw_decode(text)
+        data = json.loads(fenced[1] if fenced else text)
     except json.JSONDecodeError as error:
         raise ValueError(f"模型返回无效 JSON（{error}）") from error
     if not isinstance(data, dict):
@@ -75,14 +86,14 @@ def parse_json_reply(response):
     return data
 
 
-def save_checkpoint(directory, day, articles, *, suffix=""):
+def save_checkpoint(directory, day, data, *, suffix=""):
     directory.mkdir(parents=True, exist_ok=True)
     destination = directory / f"{day.isoformat()}{suffix}.json"
     file = NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, suffix=".tmp", delete=False)
     temporary = Path(file.name)
     try:
         with file:
-            json.dump(articles, file, ensure_ascii=False, indent=2)
+            json.dump(data, file, ensure_ascii=False, indent=2)
             file.write("\n")
         temporary.replace(destination)
     finally:
@@ -111,13 +122,25 @@ ENGLISH_TAGS = {
 }
 TAGS = list(ENGLISH_TAGS.values())
 
+
+def normalize_tag(tag):
+    if isinstance(tag, str):
+        tag = tag.strip()
+        tag = ENGLISH_TAGS.get(tag.lower(), tag)
+        if tag in TAGS:
+            return tag
+    return "其他"
+
+
 # 模型配置
 MODEL = "deepseek-v4-flash"
+CONTEXT_BUDGET = 950_000  # UTF-8 字节粗估，另预留输出空间。
 DEFAULT_MAX_OUTPUT_TOKENS = 32_768
 THINKING_ENABLED = False
 # THINKING_ENABLED = True
 REASONING_EFFORT = None
 # REASONING_EFFORT = "high"
+ARTICLE_REASONING_EFFORT = (REASONING_EFFORT or "high") if THINKING_ENABLED else None
 
 # DeepSeek 官方单价，人民币元／百万 tokens。
 # https://api-docs.deepseek.com/zh-cn/quick_start/pricing
@@ -137,16 +160,15 @@ THINKING_TOKENS = {"low": 300, "high": 700, "max": 2000}
 EFFORT_ALIASES = {"minimal": "low", "medium": "high", "xhigh": "high", "ultra": "max"}
 
 
-def print_cost_estimate(request_messages, response_tokens, *, effort=None, label="", article_count=0, max_tokens=None):
+def print_cost_estimate(request_texts, response_tokens, *, effort=None, label="", article_count=0, max_tokens=None):
     requests = 0
     input_tokens = 0
-    for messages in request_messages:
+    for prompt, material in request_texts:
         requests += 1
-        for message in messages:
-            content = message["content"]
-            non_ascii = sum(not char.isascii() for char in content)
+        for text in (prompt, material):
+            non_ascii = sum(not char.isascii() for char in text)
             # 粗估英文字符 0.3 token、非 ASCII 字符 0.6 token，再计消息格式。
-            input_tokens += ceil(0.3 * (len(content) + non_ascii)) + 12
+            input_tokens += ceil(0.3 * (len(text) + non_ascii)) + 12
 
     effort_label = EFFORT_ALIASES.get(effort, effort) if effort else "关闭"
     budget_units = max(requests, ceil(article_count / 10))
@@ -172,29 +194,34 @@ def print_cost_estimate(request_messages, response_tokens, *, effort=None, label
     )
 
 
-def request_news_json(
-    client, prompt, articles, validate, *, label, response_tokens, input_budget, max_tokens=DEFAULT_MAX_OUTPUT_TOKENS,
-    effort=None, english=False, attempts=2,
+def request_model_json(
+    client, prompt, material, validate, *, label, response_tokens=None, article_count=1,
+    input_budget=None, max_tokens=DEFAULT_MAX_OUTPUT_TOKENS, effort=None, english=False, attempts=2,
 ):
     from openai import BadRequestError
 
-    messages = [
-        {"role": "system", "content": prompt},
-        {"role": "user", "content": json.dumps(articles, ensure_ascii=False, separators=(",", ":"))},
-    ]
+    if not isinstance(material, str):
+        material = json.dumps(material, ensure_ascii=False, separators=(",", ":"))
+    material_bytes = len(material.encode("utf-8"))
+    if input_budget is None:
+        input_budget = CONTEXT_BUDGET - max_tokens
+    system_prompt = prompt
     options = {"reasoning_effort": effort} if effort else {}
     for attempt in range(attempts):
-        input_bytes = sum(len(message["content"].encode("utf-8")) for message in messages)
-        if input_bytes > input_budget:
+        if len(system_prompt.encode("utf-8")) + material_bytes > input_budget:
             raise OverflowError(f"{label}输入超过单次请求预算")
-        print_cost_estimate(
-            (messages,), response_tokens, effort=effort, label=f"{label}重试" if attempt else label,
-            article_count=len(articles), max_tokens=max_tokens,
-        )
+        if response_tokens is not None:
+            print_cost_estimate(
+                ((system_prompt, material),), response_tokens, effort=effort, label=f"{label}重试" if attempt else label,
+                article_count=article_count, max_tokens=max_tokens,
+            )
         try:
             response = client.chat.completions.create(
                 model=MODEL,
-                messages=messages,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": material},
+                ],
                 response_format={"type": "json_object"},
                 extra_body={"thinking": {"type": "enabled" if effort else "disabled"}},
                 max_tokens=max_tokens,
@@ -207,17 +234,19 @@ def request_news_json(
             ):
                 raise OverflowError(f"{label}上下文超限") from error
             raise
-        if response.choices and response.choices[0].finish_reason == "length":
+        choice = response.choices[0] if response.choices else None
+        if choice is not None and choice.finish_reason == "length":
             raise EOFError(f"{label}的模型响应达到输出长度限制")
         try:
-            return validate(parse_json_reply(response))
+            return validate(parse_json_reply(choice.message.content if choice else None))
         except ValueError as error:
             if attempt + 1 == attempts:
                 raise ValueError(f"{label}的模型响应校验失败（{error}）") from error
-            if english:
-                messages[0]["content"] = prompt + "\nCheck all requested constraints, then return the requested JSON."
-            else:
-                messages[0]["content"] = f"{prompt}\n上次响应校验失败：{error}。请按要求返回完整的 JSON。"
+            correction = (
+                "Check all requested constraints, then return a single valid JSON object."
+                if english else f"上次响应校验失败：{error}。请按要求返回一个完整的 JSON 对象。"
+            )
+            system_prompt = f"{prompt}\n{correction}"
 
 
 # 摘要规则与新闻材料分别用于 system 和 user 消息。
@@ -263,8 +292,7 @@ def short_input_hash(article):
         settings = (MODEL, mode, effort, ENGLISH_PROMPT_TEMPLATE + ENGLISH_ARTICLE_TEMPLATE, tuple(ENGLISH_TAGS.items()))
     else:
         settings = (MODEL, mode, effort, PROMPT_TEMPLATE + ARTICLE_TEMPLATE, TAGS)
-    data = json.dumps((settings, article), sort_keys=True).encode("utf-8")
-    return hashlib.sha256(data).hexdigest()
+    return json_sha256((settings, article))
 
 
 # use_proxy 为 true 的来源使用本机 HTTP 代理访问采集入口和原文。

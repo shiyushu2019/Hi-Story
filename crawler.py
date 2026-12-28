@@ -4,6 +4,7 @@ import http.client
 import json
 import re
 import xml.etree.ElementTree as ET
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -11,7 +12,7 @@ from email.utils import parsedate_to_datetime
 from html import unescape
 from html.parser import HTMLParser
 from time import sleep
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urldefrag, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -101,7 +102,7 @@ def fetch_text(opener, url):
                     return data.decode(charset, errors="replace")
                 except LookupError:
                     return data.decode("utf-8", errors="replace")
-        except (http.client.HTTPException, OSError, URLError) as error:
+        except (http.client.HTTPException, OSError, EOFError, zlib.error) as error:
             retryable = not isinstance(error, HTTPError) or error.code in RETRYABLE_STATUS
             if not retryable or attempt == 3:
                 raise RuntimeError(f"请求失败 {url} ({error})") from error
@@ -125,16 +126,17 @@ def parse_article_body(html, body_markers):
 
 
 def article_published_at(parser, url):
-    return beijing_timestamp(parser.metadata.get("article:published_time", ""), url)
+    return beijing_timestamp(parser.metadata.get("article:published_time"), url)
 
 
 def beijing_timestamp(value, url):
-    try:
-        published_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if published_at.tzinfo is not None:
-            return published_at.astimezone(BEIJING_TIME)
-    except ValueError:
-        pass
+    if isinstance(value, str):
+        try:
+            published_at = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if published_at.tzinfo is not None:
+                return published_at.astimezone(BEIJING_TIME)
+        except (ValueError, OverflowError):
+            pass
     raise RuntimeError(f"未提取到带时区的新闻发布时间 {url}")
 
 
@@ -261,8 +263,12 @@ class Special:
             "$filter": f"PublicationDateAndTime ge {start:%Y-%m-%dT%H:%M:%SZ} and PublicationDateAndTime lt {end:%Y-%m-%dT%H:%M:%SZ}",
         })
         page_url = f"{entry_url}?{query}"
+        seen_pages = set()
         links = []
         while page_url:
+            if page_url in seen_pages:
+                raise RuntimeError(f"世卫组织疫情通报分页循环 {page_url}")
+            seen_pages.add(page_url)
             page = fetch_text(opener, page_url)
             try:
                 data = json.loads(page)
@@ -277,7 +283,7 @@ class Special:
                     links.append(news_link(entry_url, path, title, published_at))
                 next_page = data.get("@odata.nextLink")
                 page_url = urljoin(page_url, next_page) if next_page else None
-            except (KeyError, TypeError, ValueError) as error:
+            except (AttributeError, KeyError, TypeError, ValueError) as error:
                 raise RuntimeError(f"世卫组织疫情通报无法解析 {entry_url}（{error}）") from error
         return links
 

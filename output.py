@@ -97,19 +97,18 @@ def article_tex(article):
         details = r"\quad ".join(source_line(source) for source in sources)
         byline = r"{\small\color{muted} " + details + r"\par}"
         summary = article.get("summary")
-        if not summary and "video" in urlsplit(article.get("url") or "").path.split("/"):
+        body = tex_paragraphs(summary or "该报道未提供摘要。")
+        if level == 3:
+            parts.extend([
+                r"\stepcounter{subsection}",
+                r"{\leftskip=3.2em\noindent\llap{\makebox[3.2em][l]{\bfseries\thesubsection}}"
+                + body + r"\par" + byline + "}",
+                r"\smallskip",
+            ])
+        elif not summary and "video" in urlsplit(article.get("url") or "").path.split("/"):
             parts.append(r"{\small\color{muted} 视频报道\quad " + details + r"\par}")
         else:
-            body = tex_paragraphs(summary or "该报道未提供摘要。")
-            if level == 2:
-                parts.extend([byline, body])
-            else:
-                parts.extend([
-                    r"\stepcounter{subsection}",
-                    r"{\leftskip=3.2em\noindent\llap{\makebox[3.2em][l]{\bfseries\thesubsection}}"
-                    + body + r"\par" + byline + "}",
-                    r"\smallskip",
-                ])
+            parts.extend([byline, body])
     return "\n\n".join(parts)
 
 
